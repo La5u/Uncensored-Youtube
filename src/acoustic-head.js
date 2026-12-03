@@ -6,12 +6,32 @@
   // with the decoder's scores on every slot.
   var root = typeof globalThis !== "undefined" ? globalThis : this;
 
+  function assertFinite(values, label) {
+    for (var i = 0; i < values.length; i += 1) {
+      if (!Number.isFinite(values[i])) throw new Error("Non-finite value in " + label);
+    }
+  }
+
+  function assertBounds(offset, size, total, label) {
+    if (!Number.isInteger(offset) || !Number.isInteger(size) || offset < 0 || size < 0 || offset + size > total) {
+      throw new Error("Out-of-bounds tensor in " + label);
+    }
+  }
+
   // File: uint32 LE header length, JSON header, then float32 / int8 tensors (int8 rows carry a
   // float32 scale). See tmp/acoustic-train-20261112/export_head.py.
   function parse(buffer) {
     var bytes = buffer instanceof ArrayBuffer ? buffer : buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
     var length = new DataView(bytes).getUint32(0, true);
     var header = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 4, length)));
+    if (!Number.isFinite(header.threshold) || !Number.isFinite(header.margin)) {
+      throw new Error("Non-finite acoustic head threshold or margin");
+    }
+    if (header.fusion) {
+      if (!Number.isFinite(header.fusion.threshold)) throw new Error("Non-finite fusion threshold");
+      assertFinite(header.fusion.weights, "fusion.weights");
+      assertFinite(header.fusion.unscored, "fusion.unscored");
+    }
     var base = 4 + length;
     var models = header.models.map(function load(tensors) {
       var model = {};
@@ -19,14 +39,20 @@
         var spec = tensors[name];
         var size = spec[1].reduce(function multiply(a, b) { return a * b; }, 1);
         if (spec[0] === "f32") {
+          assertBounds(base + spec[2], 4 * size, bytes.byteLength, name);
           model[name] = new Float32Array(bytes.slice(base + spec[2], base + spec[2] + 4 * size));
+          assertFinite(model[name], name);
           return;
         }
+        assertBounds(base + spec[2], size, bytes.byteLength, name);
+        assertBounds(base + spec[3], 4 * spec[1][0], bytes.byteLength, name + " scale");
         var q = new Int8Array(bytes, base + spec[2], size);
         var scale = new Float32Array(bytes.slice(base + spec[3], base + spec[3] + 4 * spec[1][0]));
+        assertFinite(scale, name + " scale");
         var row = size / spec[1][0];
         var w = new Float32Array(size);
         for (var i = 0; i < size; i += 1) w[i] = q[i] * scale[Math.floor(i / row)];
+        assertFinite(w, name);
         model[name] = w;
       });
       return model;
@@ -149,14 +175,18 @@
   // The head's most probable word and its probability.
   function top(head, probs) {
     var best = 0;
-    for (var c = 1; c < probs.length; c += 1) if (probs[c] > probs[best]) best = c;
+    for (var c = 1; c < probs.length; c += 1) {
+      if (Number.isFinite(probs[c]) && (!Number.isFinite(probs[best]) || probs[c] > probs[best])) best = c;
+    }
     return { word: head.words[best], p: probs[best] };
   }
 
   // Head word for an uncertain slot when its probability clears the threshold, else "".
   function choose(head, probs, candidates) {
+    if (!probs || !probs.length) return "";
+    for (var c = 0; c < probs.length; c += 1) if (!Number.isFinite(probs[c])) return "";
     var best = top(head, probs);
-    return best.p >= head.threshold && (!candidates || candidates.indexOf(best.word) >= 0) ? best.word : "";
+    return Number.isFinite(best.p) && best.p >= head.threshold && (!candidates || candidates.indexOf(best.word) >= 0) ? best.word : "";
   }
 
   // Fusion (only when the file carries `fusion`): softmax over the head's words of
@@ -167,21 +197,66 @@
   function fuse(head, probs, decision, candidates, minLogProb) {
     var f = head.fusion, scores = Object.create(null), z = [], best = 0, total = 0;
     var decoderWord = decision && decision.word || "";
-    var fill = isFinite(decision && decision.prunedMax) ? decision.prunedMax - f.unscored[0] : f.unscored[1];
+    var fill = Number.isFinite(decision && decision.prunedMax) ? decision.prunedMax - f.unscored[0] : f.unscored[1];
     ((decision && decision.scores) || []).forEach(function index(s) { scores[s.word] = s; });
     head.words.forEach(function logit(word, c) {
       var s = scores[word];
-      z.push(f.weights[0] * Math.log(Math.max(probs[c], 1e-12)) + f.weights[1] * (s ? s.logp : fill) + f.weights[2] * (s ? s.withNext : fill));
-      if (z[c] > z[best]) best = c;
+      var prob = probs[c];
+      var logp = s ? s.logp : fill;
+      var withNext = s ? s.withNext : fill;
+      var v = Number.isFinite(prob) && Number.isFinite(logp) && Number.isFinite(withNext)
+        ? f.weights[0] * Math.log(Math.max(prob, 1e-12)) + f.weights[1] * logp + f.weights[2] * withNext
+        : NaN;
+      z.push(v);
+      if (Number.isFinite(v) && (!Number.isFinite(z[best]) || v > z[best])) best = c;
     });
-    z.forEach(function add(v) { total += Math.exp(v - z[best]); });
-    var word = head.words[best], p = 1 / total;
-    if (p < f.threshold || (candidates && candidates.indexOf(word) < 0)) word = decoderWord;
+    var valid = z.length > 0 && z.every(Number.isFinite);
+    if (valid) z.forEach(function add(v) { total += Math.exp(v - z[best]); });
+    var word = head.words[best], p = valid && Number.isFinite(total) && total > 0 ? 1 / total : NaN;
+    if (!Number.isFinite(p) || !(p >= f.threshold) || (candidates && candidates.indexOf(word) < 0)) word = decoderWord;
     var known = head.words.indexOf(decoderWord);
     if (decoderWord && (known < 0 || (!uncertain(decision, minLogProb, head.margin) && f.family[best] === f.family[known]))) {
       word = decoderWord;
     }
     return { word: word, p: p };
+  }
+
+  var CASCADE_THRESHOLD = 0.95;
+  var CASCADE_TEXT_WEIGHT = 0.4;
+
+  // Decoder-skip cascade: combine head probabilities with optional text-model probabilities
+  // (log p_head + w * log p_text). When the top word clears `threshold` and is a candidate,
+  // return it so Whisper can skip its expensive autoregressive decoder pass entirely.
+  function cascade(head, probs, textProbs, candidates, threshold, textWeight) {
+    if (!probs || probs.length !== head.words.length) return { word: "", p: 0 };
+    var tau = threshold === undefined ? CASCADE_THRESHOLD : threshold;
+    var w = textWeight === undefined ? CASCADE_TEXT_WEIGHT : textWeight;
+    var useText = Boolean(textProbs && textProbs.length === head.words.length);
+    var p = probs;
+    if (useText) {
+      var z = new Float32Array(head.words.length);
+      var maxZ = -Infinity, sum = 0, c;
+      for (c = 0; c < head.words.length; c += 1) {
+        if (!Number.isFinite(probs[c]) || !Number.isFinite(textProbs[c])) return { word: "", p: 0 };
+        z[c] = Math.log(Math.max(probs[c], 1e-12)) + w * Math.log(Math.max(textProbs[c], 1e-12));
+        if (z[c] > maxZ) maxZ = z[c];
+      }
+      for (c = 0; c < z.length; c += 1) {
+        z[c] = Math.exp(z[c] - maxZ);
+        sum += z[c];
+      }
+      if (!Number.isFinite(sum) || sum <= 0) return { word: "", p: 0 };
+      for (c = 0; c < z.length; c += 1) z[c] /= sum;
+      p = z;
+    } else {
+      for (var i = 0; i < probs.length; i += 1) {
+        if (!Number.isFinite(probs[i])) return { word: "", p: 0 };
+      }
+    }
+    var best = top(head, p);
+    var word = Number.isFinite(best.p) && best.p >= tau &&
+      (!candidates || candidates.indexOf(best.word) >= 0) ? best.word : "";
+    return { word: word, p: best.p };
   }
 
   // Fetch and parse the weights. Resolves { model, error }: on any failure model is null (run without
@@ -200,7 +275,8 @@
   }
 
   var exports = Object.freeze({ parse: parse, load: load, forward: forward, crop: crop, uncertain: uncertain,
-    top: top, choose: choose, fuse: fuse });
+    top: top, choose: choose, fuse: fuse, cascade: cascade,
+    CASCADE_THRESHOLD: CASCADE_THRESHOLD, CASCADE_TEXT_WEIGHT: CASCADE_TEXT_WEIGHT });
   root.UncensoredAcousticHead = exports;
   if (typeof module === "object" && module.exports) {
     module.exports = exports;

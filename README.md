@@ -41,10 +41,10 @@ The canonical snapshot is [`docs/evaluation-metrics.json`](docs/evaluation-metri
 | Any-candidate oracle | diagnostic | — | 90.81% | 49.83% |
 | Synthetic Filmot gap sample, rules-only | diagnostic (stale/superseded) | 110 | 85.37% | 31.82% |
 | Manual Filmot wave, rules-only | diagnostic (stale/superseded) | 275 | 69.72% | 27.64% |
-| Dense audio set, rules only | diagnostic | 2,493 | 94.87% | 49.66% |
-| Dense audio set, Whisper only | diagnostic | 2,449 | 96.52% | 85.99% |
-| Dense audio set, Whisper first | diagnostic | 2,449 | 96.34% | 90.28% |
-| Dense audio set, rules first | diagnostic | 2,449 | 95.08% | 89.10% |
+| Dense audio set, rules only | diagnostic (stale/superseded) | 2,493 | 94.87% | 49.66% |
+| Dense audio set, Whisper only | diagnostic (stale/superseded) | 2,449 | 96.52% | 85.99% |
+| Dense audio set, Whisper first | diagnostic (stale/superseded) | 2,449 | 96.34% | 90.28% |
+| Dense audio set, rules first | diagnostic (stale/superseded) | 2,449 | 95.08% | 89.10% |
 
 Development rows are in-sample.
 No held-out test score is available.

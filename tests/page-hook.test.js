@@ -239,6 +239,38 @@ assert.strictEqual(reloadCaption("mode-cycle", unambiguous), "what the fuck",
 setCaptionMode(true, true, true);
 assert.strictEqual(reloadCaption("mode-cycle", unambiguous), "what the shit");
 
+// When the content script has the text model active, Rules-only and Rules-first defer
+// initial deterministic patching to verified text-model resolutions while Whisper-first keeps it.
+function setCaptionModeWithTextModel(rulesEnabled, whisperEnabled, whisperFirst) {
+  context.dispatchEvent(new context.CustomEvent("uncensored-settings", {
+    detail: JSON.stringify({ rulesEnabled, whisperEnabled, whisperFirst, textModel: true, videoId: "test" })
+  }));
+}
+setCaptionModeWithTextModel(true, false, false);
+assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), unambiguous);
+publishCaptionWord("fuck", "text-model", "text-model");
+assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), "what the fuck");
+// Mode changes invalidate mode-dependent overrides on the same track so abstentions stay blank.
+setCaptionModeWithTextModel(true, true, false);
+assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), unambiguous,
+  "switching from Rules-only to Rules-first drops stale text-model override");
+publishCaptionWord("fuck", "text-model-provisional", "text-model");
+publishCaptionWord("shit", "media", "acoustic-fusion");
+assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), "what the shit");
+setCaptionModeWithTextModel(false, true, false);
+assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), unambiguous,
+  "leaving Rules-first drops text-assisted acoustic-fusion override");
+setCaptionModeWithTextModel(true, true, true);
+assert.strictEqual(reloadCaption("tm-defer-wf", unambiguous), "what the fuck");
+publishCaptionWord("fuck", "deterministic", "rule");
+setCaptionModeWithTextModel(true, false, false);
+assert.strictEqual(reloadCaption("tm-defer-wf", unambiguous), unambiguous,
+  "switching from Whisper-first to Rules-only drops deterministic override when Rules-only abstains");
+publishCaptionWord("fuck", "text-model", "text-model");
+assert.strictEqual(reloadCaption("tm-defer-wf", unambiguous), "what the fuck",
+  "republished eligible cached decision fills the blank");
+setCaptionMode(true, true, true);
+
 const ambiguous = "are you [__] me";
 assert.strictEqual(reloadCaption("ambiguous", ambiguous), ambiguous);
 publishCaptionWord("fucking", "media", "candidate-score");

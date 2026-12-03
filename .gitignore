@@ -14,3 +14,5 @@ test-fixtures/
 .tmp-archive/
 -.en-orig.json3
 __pycache__/
+vpn/
+uncensored-vpn-profiles.*

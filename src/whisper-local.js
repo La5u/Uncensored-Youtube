@@ -333,11 +333,14 @@
   // acoustic head may fill the slot ("acoustic-head"). When the file carries fusion parameters, the
   // head is consulted on every slot and the fused word replaces the decoder's ("acoustic-fusion").
   // The prefix chain keeps the decoder's word.
-  function applyAcousticHead(head, hidden, decision, seconds, candidates, fusion) {
+  function applyAcousticHead(head, hidden, decision, seconds, candidates, fusion, precomputedProbs) {
     var api = root.UncensoredAcousticHead || require("./acoustic-head");
     if (!fusion && !api.uncertain(decision, MIN_LOG_PROB, head.margin)) return decision;
-    var crop = api.crop(head, hidden.data, hidden.dims[1], seconds);
-    var probs = api.forward(head, crop.x, crop.mask);
+    var probs = precomputedProbs;
+    if (!probs) {
+      var crop = api.crop(head, hidden.data, hidden.dims[1], seconds);
+      probs = api.forward(head, crop.x, crop.mask);
+    }
     var word = fusion ? api.fuse(head, probs, decision, candidates, MIN_LOG_PROB).word : api.choose(head, probs, candidates);
     // `head` (top word and probability) records that the head was consulted, filled or not.
     var consulted = Object.assign({}, decision, { head: api.top(head, probs) });
@@ -349,6 +352,7 @@
   async function scoreSlots(transformers, asr, audio, candidates, slots, options) {
     var head = options && options.acousticHead;
     var fusion = Boolean(head && head.fusion);
+    var headApi = head ? (root.UncensoredAcousticHead || require("./acoustic-head")) : null;
     var hidden = await encodeAudio(transformers, asr, audio);
     var heard = Object.create(null);
     var decisions = [];
@@ -357,16 +361,41 @@
     try {
       for (index = 0; index < slots.length; index += 1) {
         var slot = slots[index] || {};
-        var decision = await scoreCandidates(transformers, asr, hidden, candidates, {
-          nextWord: slot.nextWord,
-          prefix: Array.isArray(slot.prefix) ? slot.prefix.map(function prefixWord(word) {
-            return word.tokenIndex === undefined ? word.word : heard[word.tokenIndex];
-          }).filter(Boolean).join(" ") : slot.prefix
-        });
-        if (slot.tokenIndex !== undefined) heard[slot.tokenIndex] = decision.word;
-        if (head && typeof slot.time === "number") {
-          decision = applyAcousticHead(head, hidden, decision, slot.time, candidates, fusion);
+        var headProbs = null;
+        var decision = null;
+
+        // Decoder-skip cascade: when fusion head (+ optional text probs) is already >= 0.95
+        // confident, skip the expensive autoregressive Whisper decoder pass for this slot.
+        if (fusion && headApi && typeof slot.time === "number") {
+          var crop = headApi.crop(head, hidden.data, hidden.dims[1], slot.time);
+          headProbs = headApi.forward(head, crop.x, crop.mask);
+          var hit = headApi.cascade(head, headProbs, slot.textProbs, candidates);
+          if (hit.word) {
+            decision = {
+              word: hit.word,
+              words: [hit.word],
+              transcript: "",
+              evidence: "acoustic-fusion",
+              head: headApi.top(head, headProbs)
+            };
+          }
         }
+
+        if (!decision) {
+          decision = await scoreCandidates(transformers, asr, hidden, candidates, {
+            nextWord: slot.nextWord,
+            prefix: Array.isArray(slot.prefix) ? slot.prefix.map(function prefixWord(word) {
+              return word.tokenIndex === undefined ? word.word : heard[word.tokenIndex];
+            }).filter(Boolean).join(" ") : slot.prefix
+          });
+          if (slot.tokenIndex !== undefined) heard[slot.tokenIndex] = decision.word;
+          if (head && typeof slot.time === "number") {
+            decision = applyAcousticHead(head, hidden, decision, slot.time, candidates, fusion, headProbs);
+          }
+        } else if (slot.tokenIndex !== undefined) {
+          heard[slot.tokenIndex] = decision.word;
+        }
+
         decisions.push(slot.hybridRuleWord
           ? arbitrateHybridResolution(slot.hybridRuleWord, decision, slot.hybridRuleSource)
           : decision);

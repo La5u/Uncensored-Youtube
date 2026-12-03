@@ -23,15 +23,17 @@ const injectedScripts = [
   "src/timedtext.js"
 ];
 const contentScripts = injectedScripts.slice(1).concat([
+  "src/text-model.js",
   "src/sabr-parser.js",
   "src/audio-capture.js",
   "src/content.js"
 ]);
+const webAccessible = injectedScripts.concat(["src/models/text-model.bin"]);
 
 assert.ok(chromiumManifest.permissions.includes("offscreen"));
 assert.strictEqual(chromiumManifest.message_serialization, "structured_clone");
-assert.deepStrictEqual(chromiumManifest.web_accessible_resources[0].resources, injectedScripts);
-assert.deepStrictEqual(firefoxManifest.web_accessible_resources[0].resources, injectedScripts);
+assert.deepStrictEqual(chromiumManifest.web_accessible_resources[0].resources, webAccessible);
+assert.deepStrictEqual(firefoxManifest.web_accessible_resources[0].resources, webAccessible);
 assert.deepStrictEqual(chromiumManifest.content_scripts[0].js, contentScripts);
 assert.deepStrictEqual(firefoxManifest.content_scripts[0].js, contentScripts);
 assert.ok(injectedScripts.every((script, index) => index === injectedScripts.length - 1 ||
@@ -65,12 +67,12 @@ async function popupShows(stored, toggleHead = false) {
     cpu: elements.modeCpu.textContent, soundCheck: !elements.acousticHead.disabled, enabled: !elements.modeControls.disabled };
 }
 (async () => {
-  assert.deepStrictEqual(await popupShows({}), { precision: "Up to 89%", coverage: "Up to 87%", mode: "auto", current: "Next video: Rules first (measuring)", cpu: "Moderate", soundCheck: true, enabled: true });
+  assert.deepStrictEqual(await popupShows({}), { precision: "Not measured", coverage: "Not measured", mode: "auto", current: "Next video: Rules first (measuring)", cpu: "Moderate", soundCheck: true, enabled: true });
   assert.deepStrictEqual(await popupShows({ autoMode: "whisper-first", whisperSpeed: [1, 1, 1, 1, 1] }),
-    { precision: "Up to 97%", coverage: "Up to 95%", mode: "auto", current: "Next video: Whisper first", cpu: "High", soundCheck: true, enabled: true });
+    { precision: "Not measured", coverage: "Not measured", mode: "auto", current: "Next video: Whisper first", cpu: "High", soundCheck: true, enabled: true });
   assert.strictEqual((await popupShows({ rulesEnabled: true, whisperEnabled: true })).mode, "auto");
   assert.strictEqual((await popupShows({ whisperEnabled: false })).mode, "rules");
-  assert.deepStrictEqual(await popupShows({ mode: "rules" }), { precision: "Up to 82%", coverage: "Up to 39%", mode: "rules", current: null, cpu: "Minimal", soundCheck: false, enabled: true });
+  assert.deepStrictEqual(await popupShows({ mode: "rules" }), { precision: "Not measured", coverage: "Not measured", mode: "rules", current: null, cpu: "Minimal", soundCheck: false, enabled: true });
   assert.strictEqual((await popupShows({ mode: "whisper", acousticHead: false })).coverage, "Up to 90%");
   assert.strictEqual((await popupShows({ mode: "whisper" }, true)).coverage, "Up to 90%");
   // Stored "off" and legacy both-off become the switch off with the slider at Automatic.

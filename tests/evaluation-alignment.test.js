@@ -178,4 +178,64 @@ assert.strictEqual(offsetAligned.expected.get(20), "fuck");
 assert.strictEqual(offsetAligned.expected.get(21), "shit");
 assert.strictEqual(offsetAligned.expected.get(22), "bitch");
 
+// Configured gold labels in expectedByToken must never be overwritten by context proposals or compound normalization.
+const protectedGold = align([{
+  tokenIndex: 40,
+  timeSeconds: 10,
+  context: "they will [__] face this is good"
+}], manualSwearEvents({
+  events: [{ tStartMs: 10000, dDurationMs: 1000, segs: [{ utf8: "they will fuck face this is good" }] }]
+}), { 40: ["fuckface"] });
+assert.strictEqual(protectedGold.expected.get(40), "fuckface");
+
+// Timing pass must not assign a nearby visible swear as the hidden label for a blank.
+const visibleOnlyBefore = align([{
+  tokenIndex: 50,
+  timeSeconds: 10.5,
+  context: "all that shit's [__]"
+}], manualSwearEvents({
+  events: [{ tStartMs: 10000, dDurationMs: 1000, segs: [{ utf8: "all that shit's crazy" }] }]
+}));
+assert.strictEqual(visibleOnlyBefore.expected.has(50), false);
+
+const visibleOnlyAfter = align([{
+  tokenIndex: 51,
+  timeSeconds: 10.5,
+  context: "what a [__] shit show"
+}], manualSwearEvents({
+  events: [{ tStartMs: 10000, dDurationMs: 1000, segs: [{ utf8: "what a wild shit show" }] }]
+}));
+assert.strictEqual(visibleOnlyAfter.expected.has(51), false);
+
+// When a visible swear is followed by a genuine hidden swear (even at end of context without two-sided proposal),
+// the timing pass skips the visible swear and assigns the hidden one.
+const visibleThenHidden = align([{
+  tokenIndex: 52,
+  timeSeconds: 10.2,
+  context: "all that shit's for [__]"
+}], manualSwearEvents({
+  events: [{ tStartMs: 10000, dDurationMs: 1000, segs: [{ utf8: "all that shit's for fucking" }] }]
+}));
+assert.strictEqual(visibleThenHidden.expected.get(52), "fucking");
+
+// Same swear both visible and hidden: only the hidden occurrence is assigned to the blank.
+const visibleAndRepeated = align([{
+  tokenIndex: 53,
+  timeSeconds: 10.2,
+  context: "oh shit [__]"
+}], manualSwearEvents({
+  events: [{ tStartMs: 10000, dDurationMs: 1000, segs: [{ utf8: "oh shit shit" }] }]
+}));
+assert.strictEqual(visibleAndRepeated.expected.get(53), "shit");
+
+// Adjacent blanks with surrounding visible swears preserve sibling blanks as single-position wildcards.
+const siblingBlanks = align([
+  { tokenIndex: 54, timeSeconds: 10.2, context: "fuck [__] … this shit", rawContext: "fuck [__] … this shit" },
+  { tokenIndex: 55, timeSeconds: 10.5, context: "fuck … [__] this shit", rawContext: "fuck … [__] this shit" }
+], manualSwearEvents({
+  events: [{ tStartMs: 10000, dDurationMs: 1000, segs: [{ utf8: "fuck fuck fuck this shit" }] }]
+}));
+assert.strictEqual(siblingBlanks.expected.get(54), "fuck");
+assert.strictEqual(siblingBlanks.expected.get(55), "fuck");
+
 console.log("evaluation-alignment.test.js passed");

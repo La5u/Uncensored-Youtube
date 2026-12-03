@@ -66,6 +66,7 @@
   function dispatchSettings(data) {
     var detail = Object.assign({}, settings, {
       audioEnabled: audioEnabled,
+      textModel: Boolean(globalThis.UncensoredTextModel),
       videoId: activeVideoId
     });
 

@@ -25,17 +25,29 @@ assert.strictEqual(data.rows.find((row) => row.id === "dense-audio-whisper").dia
 assert.strictEqual(data.rows.find((row) => row.id === "dense-audio-hybrid").correct, 2211);
 const staleRow = data.rows.find((row) => row.id === "manual-filmot-wave-20260905");
 assert.ok(staleRow.stale && staleRow.superseded);
-// Dense reports re-measured on the 1.6.3 code (generated word-class rules off).
+// Dense reports from 1.6.3 are marked stale after post-1.6.3 evaluator/model changes.
 assert.ok(["dense-audio-rules", "dense-audio-whisper", "dense-audio-hybrid", "dense-audio-rules-first"].every((id) => {
   const row = data.rows.find((candidate) => candidate.id === id);
-  return !row.stale && row.diagnostic && row.status === "diagnostic";
+  return row.stale === true && row.diagnostic && row.status === "diagnostic";
 }));
+const evaluator = require("../tools/evaluate-whisper-only");
 assert.deepStrictEqual(currentFingerprints(), {
-  rulesFingerprint: require("../tools/evaluate-whisper-only").rulesFingerprint(),
-  rulesAuxFingerprint: require("../tools/evaluate-whisper-only").auxiliaryRulesFingerprint(),
-  rulesEngineFingerprint: require("../tools/evaluate-whisper-only").rulesEngineFingerprint()
+  rulesFingerprint: evaluator.rulesFingerprint(),
+  rulesAuxFingerprint: evaluator.auxiliaryRulesFingerprint(),
+  rulesEngineFingerprint: evaluator.rulesEngineFingerprint(),
+  decisionFingerprint: evaluator.decisionFingerprint(),
+  transcriptGenerationFingerprint: evaluator.transcriptGenerationFingerprint("", "src/models/acoustic-head-cnn.bin"),
+  textModelFingerprint: evaluator.textModelFingerprint("src/models/text-model.bin")
 });
-assert.deepStrictEqual(fingerprintMismatches({ ...currentFingerprints(), rulesFingerprint: "old" }, currentFingerprints()), ["rulesFingerprint"]);
+assert.deepStrictEqual(fingerprintMismatches({ ...currentFingerprints(), mode: "whisper-only", rulesFingerprint: "old" }, currentFingerprints()), ["rulesFingerprint"]);
+assert.deepStrictEqual(fingerprintMismatches({ ...currentFingerprints(), mode: "whisper-only", decisionFingerprint: "old" }, currentFingerprints()), ["decisionFingerprint"]);
+assert.deepStrictEqual(fingerprintMismatches({ ...currentFingerprints(), mode: "whisper-only", transcriptGenerationFingerprint: "old" }, currentFingerprints()), ["transcriptGenerationFingerprint"]);
+assert.deepStrictEqual(fingerprintMismatches({ ...currentFingerprints(), mode: "rules-only", textModelFingerprint: "old" }, currentFingerprints()), ["textModelFingerprint"]);
+assert.deepStrictEqual(
+  fingerprintMismatches({ ...currentFingerprints(), mode: "rules-only", rulesScoring: "any-candidate", textModelFingerprint: undefined }, currentFingerprints()),
+  [],
+  "any-candidate oracle must not require a text-model fingerprint"
+);
 assert.strictEqual(strictProvenanceRequested({ strictProvenance: true }), true);
 assert.match(render(data), /Historical validation \(unverified\) \| diagnostic \| 9/);
 assert.strictEqual(data.rows.find((row) => row.id === "held-out-validation").status, "diagnostic");
@@ -54,6 +66,20 @@ for (const status of ["held-out-validation", "held-out-test"]) {
 
 const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "uncensored-metrics-"));
 const reportPath = path.join(temporaryDirectory, "report.json");
+function makeResults(scoredCount, attemptedCount, correctCount) {
+  const out = [];
+  for (let i = 0; i < scoredCount; i += 1) {
+    const attempted = i < attemptedCount;
+    const correct = i < correctCount;
+    out.push({
+      expected: ["fuck"],
+      word: attempted ? (correct ? "fuck" : "shit") : "",
+      attempted,
+      correct
+    });
+  }
+  return out;
+}
 const report = {
   complete: true,
   mode: "whisper-only",
@@ -61,13 +87,20 @@ const report = {
   rulesFingerprint: "3707:39:qoalur",
   rulesAuxFingerprint: "1vqdx59",
   rulesEngineFingerprint: "gzlhma",
+  decisionFingerprint: "olddec",
+  transcriptGenerationFingerprint: "oldtg",
   summary: {
     scoredCount: 3980,
     attemptedCount: 3123,
     correctCount: 3017,
     precision: 3017 / 3123,
     coverage: 3017 / 3980
-  }
+  },
+  fixtures: [{
+    name: "sample",
+    skipped: false,
+    results: makeResults(3980, 3123, 3017)
+  }]
 };
 fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 const fingerprint = reportFingerprint(reportPath);
@@ -134,10 +167,27 @@ fs.writeFileSync(manifestPath, manifestRaw);
 const heldOutReport = {
   ...report,
   ...currentFingerprints(),
+  pairClass: "manual-auto",
+  rulesScoring: "strict",
+  limit: 0,
+  allowUnscored: false,
   creatorManifest: manifestPath,
-  creatorManifestFingerprint: require("../tools/evaluate-whisper-only").contentFingerprint(manifestRaw),
+  creatorManifestFingerprint: evaluator.contentFingerprint(manifestRaw),
   creatorSplit: "test",
-  prospective: true
+  prospective: true,
+  summary: {
+    ...report.summary,
+    creatorMacro: { creatorCount: 1, contributingCreatorCount: 1, attemptedCreatorCount: 1 }
+  },
+  fixtures: [{
+    name: "heldout-fixture",
+    skipped: false,
+    pairClass: "manual-auto",
+    creator: "Held-out",
+    creatorId: "UCXGcEdl8PDZPpqB5zjLoQ2w",
+    creatorSplit: "test",
+    results: makeResults(3980, 3123, 3017)
+  }]
 };
 const heldOutReportPath = path.join(temporaryDirectory, "held-out-report.json");
 fs.writeFileSync(heldOutReportPath, `${JSON.stringify(heldOutReport, null, 2)}\n`);
@@ -158,6 +208,56 @@ const heldOutRow = {
 };
 const heldOutData = { schemaVersion: 1, asOf: data.asOf, rows: [heldOutRow] };
 assert.doesNotThrow(() => validate(heldOutData, { strictProvenance: true }));
+// Hardened validator checks: prospective manifest required, valid fixture records, and model/decision staleness.
+assert.throws(() => validateReport({ ...report, fixtures: [] }, { mode: "whisper-only" }), /valid fixture records/);
+assert.throws(() => validateReport({
+  ...report,
+  fixtures: [{ name: "sample", skipped: false, results: makeResults(10, 10, 10) }]
+}, { mode: "whisper-only" }), /does not match fixture records/);
+assert.throws(() => validateReport({
+  ...report,
+  summary: { scoredCount: 1, attemptedCount: 1, correctCount: 1, precision: 1, coverage: 1 },
+  fixtures: [{ name: "tampered", skipped: false, results: [
+    { expected: ["fuck"], word: "shit", context: "what the [__]", attempted: true, correct: true }
+  ] }]
+}, { mode: "whisper-only" }), /Result correctness does not match record/);
+assert.throws(() => validateReport({
+  ...report,
+  mode: "rules-only",
+  summary: { scoredCount: 1, attemptedCount: 1, correctCount: 1, precision: 1, coverage: 1 },
+  fixtures: [{ name: "tampered-candidates", skipped: false, results: [
+    { expected: ["fuck"], word: "", candidates: ["shit"], candidateScoring: true, context: "what the [__]", attempted: true, correct: true }
+  ] }]
+}, { mode: "rules-only" }), /Result correctness does not match record/);
+assert.throws(() => validateReport({
+  ...heldOutReport,
+  fixtures: [...heldOutReport.fixtures, {
+    name: "dropped-audio", skipped: true, reason: "incomplete audio coverage",
+    pairClass: "manual-auto", creator: "Held-out", creatorId: "UCXGcEdl8PDZPpqB5zjLoQ2w", creatorSplit: "test"
+  }]
+}, { mode: "whisper-only", status: "held-out-test" }), /dropped fixture/);
+const nonProspectiveManifestPath = path.join(temporaryDirectory, "non-prospective-manifest.json");
+const nonProspectiveManifestRaw = JSON.stringify({
+  version: 1,
+  prospective: false,
+  frozenAt: new Date(Date.now() - 1000).toISOString(),
+  method: "Retrospective split.",
+  creators: [{ name: "Held-out", channelId: "UCXGcEdl8PDZPpqB5zjLoQ2w", split: "test" }]
+});
+fs.writeFileSync(nonProspectiveManifestPath, nonProspectiveManifestRaw);
+assert.throws(() => validateReport({
+  ...heldOutReport,
+  creatorManifest: nonProspectiveManifestPath,
+  creatorManifestFingerprint: evaluator.contentFingerprint(nonProspectiveManifestRaw)
+}, { mode: "whisper-only", status: "held-out-test" }), /manifest .* must be prospective/);
+assert.throws(() => validate({
+  ...heldOutData,
+  rows: [{ ...heldOutRow, source: { ...heldOutRow.source, decisionFingerprint: "stale" } }]
+}), /decisionFingerprint mismatch|stale/);
+assert.throws(() => validate({
+  ...heldOutData,
+  rows: [{ ...heldOutRow, source: { ...heldOutRow.source, transcriptGenerationFingerprint: "stale" } }]
+}), /transcriptGenerationFingerprint mismatch|stale/);
 for (const strictProvenance of [false, true]) {
   const check = (row) => validate({ ...heldOutData, rows: [row] }, { strictProvenance });
   for (const key of ["scoredSlots", "attempted", "correct"]) {
@@ -175,6 +275,9 @@ for (const strictProvenance of [false, true]) {
     source: { ...heldOutRow.source, report: reportPath, reportFingerprint: fingerprint,
       rulesFingerprint: report.rulesFingerprint, rulesAuxFingerprint: report.rulesAuxFingerprint,
       rulesEngineFingerprint: report.rulesEngineFingerprint,
+      decisionFingerprint: report.decisionFingerprint,
+      transcriptGenerationFingerprint: report.transcriptGenerationFingerprint,
+      textModelFingerprint: undefined,
       creatorManifest: undefined, creatorManifestFingerprint: undefined }
   }), /lacks creator manifest provenance/);
 }

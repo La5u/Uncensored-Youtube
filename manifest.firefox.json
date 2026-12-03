@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Uncensored YouTube – Restore Swear Words",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "description": "Replaces the [ __ ] in YouTube's auto-generated captions with the real swear words. Runs locally, using Whisper speech recognition.",
   "icons": {
     "16": "src/icons/icon-16.png",
@@ -56,6 +56,7 @@
         "src/rules-data.js",
         "src/rules.js",
         "src/timedtext.js",
+        "src/text-model.js",
         "src/sabr-parser.js",
         "src/audio-capture.js",
         "src/content.js"
@@ -73,7 +74,8 @@
         "src/rule-data/grammar.js",
         "src/rules-data.js",
         "src/rules.js",
-        "src/timedtext.js"
+        "src/timedtext.js",
+        "src/models/text-model.bin"
       ],
       "matches": [
         "https://www.youtube.com/*"

@@ -239,6 +239,40 @@ const CANDIDATES = ["fuck", "fucking", "shit", "motherfucker", "motherfucking"];
   const replaced = await fusedSlots([0, 0, -1]);
   assert.deepStrictEqual([replaced[0].word, replaced[0].evidence, replaced[0].decoderWord], ["shit", "acoustic-fusion", "fucking"]);
 
+  // Decoder-skip cascade: when the fusion head (+ optional text probs) clears 0.95,
+  // scoreSlots skips Whisper's autoregressive decoder completely (0 prefills, 0 steps)
+  // and still feeds the chosen word into subsequent slots' prefixes.
+  const acousticHeadApi = require("../src/acoustic-head");
+  const cascadeHead = Object.assign(fusionHead([1, 1, 1]), {
+    models: [{
+      "norm.weight": new Float32Array([1]), "norm.bias": new Float32Array(1),
+      "proj.weight": new Float32Array(1), "proj.bias": new Float32Array(1),
+      "c1.weight": new Float32Array(3), "c1.bias": new Float32Array(1),
+      "cs.0.weight": new Float32Array(3), "cs.0.bias": new Float32Array(1),
+      "pool.score.weight": new Float32Array(1), "pool.score.bias": new Float32Array(1),
+      "pool.pos": new Float32Array(1),
+      "n2.weight": new Float32Array([1]), "n2.bias": new Float32Array(1),
+      "out.weight": new Float32Array(2), "out.bias": new Float32Array([5, 0]) // softmax([5,0]) ~= [0.993, 0.007]
+    }],
+    width: 1
+  });
+  const cascadeAsr = fakeAsr({ " fucking": 0.9, " so": 0.1 }, {});
+  const cascadeRes = await whisper.scoreSlots(transformers, cascadeAsr, new Float32Array([0.1]), CANDIDATES,
+    [{ tokenIndex: 0, prefix: "so", time: 1 }], { acousticHead: cascadeHead });
+  assert.deepStrictEqual([cascadeRes[0].word, cascadeRes[0].evidence], ["shit", "acoustic-fusion"]);
+  assert.strictEqual(cascadeAsr.prefills, 0, "high-confidence acoustic head must skip Whisper decoder");
+  assert.strictEqual(cascadeAsr.steps, 0);
+  // With textProbs boosting a 0.91 head score above 0.95, it skips decoder as "acoustic-fusion".
+  cascadeHead.models[0]["out.bias"] = new Float32Array([2.3, 0]); // softmax([2.3,0]) ~= [0.909, 0.091]
+  const textCascadeAsr = fakeAsr({ " fucking": 0.9, " so": 0.1 }, {});
+  const textCascadeRes = await whisper.scoreSlots(transformers, textCascadeAsr, new Float32Array([0.1]), CANDIDATES,
+    [{ tokenIndex: 0, prefix: "so", time: 1, textProbs: [0.95, 0.05] }], { acousticHead: cascadeHead });
+  assert.deepStrictEqual([textCascadeRes[0].word, textCascadeRes[0].evidence], ["shit", "acoustic-fusion"]);
+  assert.strictEqual(textCascadeAsr.prefills, 0, "high-confidence head+text must skip Whisper decoder");
+  assert.ok(acousticHeadApi.cascade(cascadeHead, [0.91, 0.09], [0.95, 0.05], CANDIDATES).p >= 0.95);
+  assert.strictEqual(acousticHeadApi.cascade(cascadeHead, [0.91, 0.09], null, CANDIDATES).word, "");
+  assert.strictEqual(acousticHeadApi.cascade(cascadeHead, [NaN, 0.1], null, CANDIDATES).word, "");
+
   assertDisposed(tensors);
 
   // Track underlying tensors (not wrappers), including replacements over several

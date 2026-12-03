@@ -351,6 +351,26 @@ assert.deepStrictEqual(adjacentTokens.map((token) => [heard(token), token.nextWo
   ["say", ""], ["say #0", "now"]
 ]);
 
+// Attached/adjacent blanks without intervening spaces must stay separate spoken pieces.
+const attachedAdjacent = timedText.collectTimedTextTokens(JSON.stringify({
+  events: [{ tStartMs: 1000, segs: [{ utf8: "look[__][__] stop [__] next" }] }]
+}), false);
+assert.strictEqual(attachedAdjacent.length, 3);
+assert.deepStrictEqual(attachedAdjacent.map((token) => [heard(token), token.nextWord]), [
+  ["look", ""],
+  ["look #0", "stop"],
+  ["look #0 #1 stop", "next"]
+]);
+
+const nbspAttached = timedText.collectTimedTextTokens(JSON.stringify({
+  events: [{ tStartMs: 1000, segs: [{ utf8: "([\u00a0__\u00a0])[\u00a0__\u00a0] end" }] }]
+}), false);
+assert.strictEqual(nbspAttached.length, 2);
+assert.deepStrictEqual(nbspAttached.map((token) => [heard(token), token.nextWord]), [
+  ["(", ")"],
+  ["( #0 )", "end"]
+]);
+
 const separatedRuleTokens = timedText.collectTimedTextTokens(JSON.stringify({
   events: [{ segs: [{ utf8: "what the [__] [__]" }] }]
 }));

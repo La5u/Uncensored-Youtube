@@ -41,7 +41,7 @@ function makeHarness(responses, browser = false) {
     clearTimeout(id) { timers.delete(id); },
     UncensoredRules: {
       CENSORED_TOKEN: "[__]",
-      CENSORED_TOKEN_REGEX: /\[__\]/,
+      CENSORED_TOKEN_REGEX: /\[\s*__\s*\]/,
       ALLOWED_WORDS: ["fuck", "shit"],
       applyDeterministicRules() { return { replacements: [] }; },
       formatWordCase(word) { return word; }
@@ -315,7 +315,7 @@ test("1. Rules only preserves a scored multi-candidate fill", () => {
   assert.strictEqual(segment.textContent, "are you shitting me");
 });
 
-test("2. Repeated cues leave an ambiguous visible blank alone", async () => {
+test("2. Repeated nonoverlapping cues resolve the active blank while overlapping cues abstain", async () => {
   const h = makeHarness([(callback) => callback({ decision: { decisions: [
     { word: "shit", evidence: "candidate-score" }
   ] } })]);
@@ -331,7 +331,184 @@ test("2. Repeated cues leave an ambiguous visible blank alone", async () => {
   }, "track-a", "video-a");
   await h.advance(0);
   assert.strictEqual(JSON.parse(h.posted.at(-1).uncensoredWhisperResolution).word, "shit");
+  assert.strictEqual(segment.textContent, "what the shit");
+
+  const overlap = makeHarness([(callback) => callback({ decision: { decisions: [
+    { word: "shit", evidence: "candidate-score" }
+  ] } })]);
+  const overlapSegment = { textContent: raw };
+  overlap.segments.push(overlapSegment);
+  overlap.audio.setOptions({ whisperFirst: true });
+  overlap.addAudio();
+  overlap.audio.rememberTimedTextData({
+    tokens: [overlap.token(0), overlap.token(1, 1, 1.5)].map((token) =>
+      ({ ...token, context: raw, deterministicWord: "fuck" })),
+    timeline: [timedCue(raw, 0, 3, 0), timedCue(raw, 0.5, 3, 1)]
+  }, "track-a", "video-a");
+  await overlap.advance(0);
+  assert.strictEqual(overlapSegment.textContent, raw);
+});
+
+test("Standalone [ __ ] cue resolves using active cue time", async () => {
+  const h = makeHarness([(callback) => callback({ decision: { decisions: [
+    { word: "fuck", evidence: "candidate-score" }
+  ] } })]);
+  const raw = "[ __ ]";
+  const segment = { textContent: raw };
+  h.segments.push(segment);
+  h.audio.setOptions({ rulesEnabled: false });
+  h.addAudio();
+  h.audio.rememberTimedTextData({
+    tokens: [{ ...h.token(0), context: raw, rawContext: raw }],
+    timeline: [timedCue(raw, 0.5, 2.5, 0)]
+  }, "track-a", "video-a");
+  await h.advance(0);
+  assert.strictEqual(segment.textContent, "fuck");
+});
+
+test("Provisional text-model fill is replaced on the same DOM node by Whisper", async () => {
+  let reply;
+  const h = makeHarness([(callback) => { reply = callback; }]);
+  const textModel = require("../src/text-model");
+  h.context.UncensoredTextModel = Object.assign({}, textModel, {
+    defaultModel: { models: [{}] },
+    prepareTrack: () => ({ stream: ["piece", "of", "[__]", "now"], blankOffsets: [2] }),
+    scoreAt: () => ({ tokenIndex: 0, word: "shit", p: 0.90, probs: new Float32Array(65) })
+  });
+  const raw = "piece of [__] now";
+  const segment = { textContent: raw };
+  h.segments.push(segment);
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: true, whisperFirst: false });
+  h.addAudio();
+  h.audio.rememberTimedTextData({
+    tokens: [{ ...h.token(0), context: raw }],
+    timeline: [timedCue(raw, 0, 3, 0)]
+  }, "track-a", "video-a");
+  await h.advance(0);
+  assert.strictEqual(segment.textContent, "piece of shit now");
+  assert.ok(reply);
+  reply({ decision: { decisions: [{ word: "fuck", evidence: "candidate-score", head: { word: "fuck", p: 0.96 } }] } });
+  await h.advance(0);
+  assert.strictEqual(segment.textContent, "piece of fuck now");
+});
+
+test("Same-track edit to a later cue invalidates shipped text-model score and retires in-flight Whisper", async () => {
+  let reply;
+  const h = makeHarness([
+    (callback) => { reply = callback; },
+    (callback) => callback({ decision: { decisions: [{ word: "fucking", evidence: "acoustic-head", head: { word: "fucking", p: 0.96 } }] } })
+  ]);
+  const textModel = require("../src/text-model");
+  const model = textModel.parse(fs.readFileSync(require.resolve("../src/models/text-model.bin")));
+  h.context.UncensoredTextModel = Object.assign({}, textModel, { defaultModel: model });
+  const raw = "I was [__]";
+  const segment = { textContent: raw };
+  h.segments.push(segment);
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false, whisperFirst: false });
+  h.audio.rememberTimedTextData({
+    tokens: [{ ...h.token(0), context: raw }],
+    timeline: [timedCue(raw, 0, 3, 0), timedCue("up", 5, 7, 1)]
+  }, "track-a", "video-a");
+  await h.advance(0);
+  const firstWord = segment.textContent;
+  h.audio.rememberTimedTextData({
+    tokens: [{ ...h.token(0), context: raw }],
+    timeline: [timedCue(raw, 0, 3, 0), timedCue("around", 5, 7, 1)]
+  }, "track-a", "video-a");
+  await h.advance(0);
+  assert.strictEqual(firstWord, "I was fucked");
+  assert.strictEqual(segment.textContent, "I was fucking");
+
+  // Also ensure a same-track edit retires an in-flight text-assisted Whisper request.
+  const h2 = makeHarness([
+    (callback) => { reply = callback; },
+    (callback) => callback({ decision: { decisions: [{ word: "fucking", evidence: "candidate-score", head: { word: "fucking", p: 0.96 } }] } })
+  ]);
+  h2.context.UncensoredTextModel = Object.assign({}, textModel, {
+    defaultModel: { models: [{}] },
+    prepareTrack: (events) => ({ stream: events.join(" ").split(/\s+/), blankOffsets: [2] }),
+    scoreAt: (_m, prepared) => {
+      const later = prepared.stream.at(-1);
+      return { tokenIndex: 0, word: later === "up" ? "fucked" : "fucking", p: 0.80, probs: new Float32Array(65) };
+    }
+  });
+  const seg2 = { textContent: raw };
+  h2.segments.push(seg2);
+  h2.audio.setOptions({ rulesEnabled: true, whisperEnabled: true, whisperFirst: false });
+  h2.addAudio();
+  h2.audio.rememberTimedTextData({
+    tokens: [{ ...h2.token(0), context: raw }],
+    timeline: [timedCue(raw, 0, 3, 0), timedCue("up", 5, 7, 1)]
+  }, "track-a", "video-a");
+  await h2.advance(0);
+  assert.ok(reply);
+  h2.audio.rememberTimedTextData({
+    tokens: [{ ...h2.token(0), context: raw }],
+    timeline: [timedCue(raw, 0, 3, 0), timedCue("around", 5, 7, 1)]
+  }, "track-a", "video-a");
+  reply({ decision: { decisions: [{ word: "fucked", evidence: "acoustic-fusion", head: { word: "fucked", p: 0.96 } }] } });
+  await h2.advance(0);
+  assert.strictEqual(seg2.textContent, "I was fucking");
+});
+
+test("Rules-only to Whisper-only mode switch clears text-model fill and runs Whisper without textProbs", async () => {
+  const h = makeHarness([(callback) => callback({ decision: { decisions: [
+    { word: "shit", evidence: "candidate-score", head: { word: "shit", p: 0.97 } }
+  ] } })]);
+  const textModel = require("../src/text-model");
+  h.context.UncensoredTextModel = Object.assign({}, textModel, {
+    defaultModel: { models: [{}] },
+    prepareTrack: () => ({ stream: ["what", "the", "[__]"], blankOffsets: [2] }),
+    scoreAt: () => ({ tokenIndex: 0, word: "fuck", p: 0.96, probs: new Float32Array(65) })
+  });
+  const raw = "what the [__]";
+  const segment = { textContent: raw };
+  h.segments.push(segment);
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false, whisperFirst: false });
+  h.audio.rememberTimedTextData({
+    tokens: [{ ...h.token(0), context: raw }],
+    timeline: [timedCue(raw, 0, 3, 0)]
+  }, "track-a", "video-a");
+  await h.advance(0);
+  assert.strictEqual(segment.textContent, "what the fuck");
+
+  h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true, whisperFirst: false });
   assert.strictEqual(segment.textContent, raw);
+  h.addAudio();
+  await h.advance(0);
+  const req = h.messages.find((m) => m.type === "transcribe");
+  assert.strictEqual(req.data.options.slots[0].textProbs, undefined);
+  assert.strictEqual(segment.textContent, "what the shit");
+});
+
+test("Turning Sound check off after a cascade hit retries from retained PCM without adding more audio", async () => {
+  const h = makeHarness([
+    (callback) => callback({ decision: { decisions: [
+      { word: "shit", evidence: "acoustic-head", head: { word: "shit", p: 0.98 } }
+    ] } }),
+    (callback) => callback({ decision: { decisions: [
+      { word: "fuck", evidence: "candidate-score" }
+    ] } })
+  ]);
+  const raw = "say [__] now";
+  const segment = { textContent: raw };
+  h.segments.push(segment);
+  h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true, acousticHead: true });
+  h.addAudio();
+  h.audio.rememberTimedTextData({
+    tokens: [h.token(0)],
+    timeline: [timedCue(raw, 0, 3, 0)]
+  }, "track-a", "video-a");
+  await h.advance(0);
+  assert.strictEqual(segment.textContent, "say shit now");
+  assert.strictEqual(h.audio.mediaAudio.segments.length, 0);
+
+  // Turn Sound check off without adding more audio: retained PCM runs the decoder.
+  h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true, acousticHead: false });
+  await h.advance(0);
+  const requests = h.messages.filter((m) => m.type === "transcribe");
+  assert.deepStrictEqual(requests.map((r) => r.data.options.acousticHead), [true, false]);
+  assert.strictEqual(segment.textContent, "say fuck now");
 });
 
 test("3. Whisper posts a decision for a slot with a suffix", async () => {
