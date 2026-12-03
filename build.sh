@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-version="${1:-1.6.3}"
+version="${1:-1.6.4}"
 if ! printf '%s\n' "$version" | awk -F. '
   NR > 1 || NF < 1 || NF > 4 { exit 1 }
   {
@@ -34,6 +34,8 @@ for browser in chromium firefox; do
   done)
   cp "$root/LICENSE" "$dist/$browser/LICENSE"
   cp "$root/README.md" "$dist/$browser/README.md"
+  mkdir -p "$dist/$browser/THIRD_PARTY_LICENSES"
+  cp "$root/THIRD_PARTY_LICENSES/transformers-APACHE-2.0.txt" "$dist/$browser/THIRD_PARTY_LICENSES/transformers-APACHE-2.0.txt"
 done
 
 zip_options="-qr -1"

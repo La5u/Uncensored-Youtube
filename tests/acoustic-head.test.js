@@ -70,6 +70,39 @@ assert.strictEqual(fuse([0.98, 0.01, 0.01], "fucking", [["fucking", -1, -2], ["f
 assert.strictEqual(fuse([0.98, 0.01, 0.01], "fucking", [["fucking", -1, -2], ["fuck", -1.5, -2.5]]), "fuck");
 assert.strictEqual(fuse([0.01, 0.01, 0.98], "fucking", [["fucking", -1, -2], ["shit", -1.5, -3.5]]), "shit");
 assert.strictEqual(fuse([0.01, 0.01, 0.98], "fucking", [["fucking", -1, -2], ["shit", -1.5, -3.5]], ["fucking"]), "fucking");
+// prunedMax === null (JSON-deserialized -Infinity) must use unscored[1] (-40), not null - 3 = -3.
+assert.strictEqual(
+  fuse([0.001, 0.001, 0.998], "fuck", [["fuck", -5, -10]], null, null),
+  "fuck",
+  "prunedMax=null must not coerce to 0 - 3 = -3 and beat a scored decoder word"
+);
+assert.strictEqual(
+  head.fuse(fused, [NaN, 0.1, 0.9], Object.assign(decision("fuck", [["fuck", -1, -2]]), { prunedMax: -6 }), null, -4).word,
+  "fuck",
+  "NaN head probabilities must fall back to decoder word"
+);
+assert.strictEqual(
+  head.fuse(fused, [0.1, 0.1, 0.8], Object.assign(decision("", [["shit", NaN, -2]]), { prunedMax: -6 }), null, -4).word,
+  "",
+  "NaN decoder scores must not accept a fused word"
+);
+assert.strictEqual(head.choose(model, new Float32Array(65).fill(NaN)), "", "choose rejects NaN probabilities");
+
+// Corrupt/non-finite weights must fail parse() (and cause load() to return model: null).
+{
+  const validBytes = Buffer.from(fs.readFileSync(path.join(__dirname, "../src/models/acoustic-head-cnn.bin")));
+  const headerLen = validBytes.readUInt32LE(0);
+  const header = JSON.parse(validBytes.subarray(4, 4 + headerLen).toString("utf8"));
+  const badF32 = Buffer.from(validBytes);
+  const biasOffset = 4 + headerLen + header.models[0]["proj.bias"][2];
+  badF32.writeFloatLE(NaN, biasOffset);
+  assert.throws(() => head.parse(badF32), /Non-finite value/);
+
+  const badScale = Buffer.from(validBytes);
+  const scaleOffset = 4 + headerLen + header.models[0]["proj.weight"][3];
+  badScale.writeFloatLE(Infinity, scaleOffset);
+  assert.throws(() => head.parse(badScale), /Non-finite value/);
+}
 // Loading: weights parse from a fetched buffer; any failure warns once and resolves null.
 (async () => {
   const bytes = fs.readFileSync(path.join(__dirname, "../src/models/acoustic-head-cnn.bin"));

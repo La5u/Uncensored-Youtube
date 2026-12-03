@@ -7,6 +7,7 @@ const ruleData = require("../src/rules-data");
 const timedText = require("../src/timedtext");
 const decision = require("../src/whisper-local");
 const acousticHead = require("../src/acoustic-head");
+const textModel = require("../src/text-model");
 const { align, manualSwearEvents } = require("./evaluation-alignment");
 const { buildProvenanceIndex, defaultReports } = require("./audit-caption-corpus");
 
@@ -53,7 +54,8 @@ function parseArgs(argv) {
     creatorSplit: "all",
     provenanceReports: "",
     model: "",
-    acousticHead: "src/models/acoustic-head-cnn.bin"
+    acousticHead: "src/models/acoustic-head-cnn.bin",
+    textModel: "src/models/text-model.bin"
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -112,6 +114,18 @@ function parseArgs(argv) {
   if (args.creatorSplit === "test" && args.skipMissing) {
     throw new Error("Prospective test evaluation cannot use --skipMissing true.");
   }
+  if (args.creatorSplit === "test" && args.names.size) {
+    throw new Error("Prospective test evaluation cannot filter fixtures with --names.");
+  }
+  if (args.creatorSplit === "test" && args.limit > 0) {
+    throw new Error("Prospective test evaluation cannot truncate slots with --limit.");
+  }
+  if (args.creatorSplit === "test" && args.rulesScoring !== "strict") {
+    throw new Error("Prospective test evaluation requires --rulesScoring strict.");
+  }
+  if (args.creatorSplit === "test" && args.allowUnscored) {
+    throw new Error("Prospective test evaluation cannot use --allowUnscored true.");
+  }
   if (args.rulesScoring !== "strict" && args.mode !== "rules-only") {
     throw new Error("--rulesScoring any-candidate requires --mode rules-only.");
   }
@@ -139,6 +153,9 @@ function validateTranscriptCache(report, args, expectedGenerationFingerprint = t
   validateTranscriptCacheWindow(report, args);
   if (report?.complete !== true) {
     throw new Error("Transcript cache is incomplete; use a complete Whisper report or omit --transcripts.");
+  }
+  if (args.mode === "rules-first") {
+    throw new Error("Transcript cache cannot be replayed in rules-first mode: skipped slots and text-assisted acoustic cascade change window grouping and decisions.");
   }
   if (report.mode !== "whisper-only" && report.mode !== "rules+whisper") {
     throw new Error("Transcript cache must be generated in whisper-only or rules+whisper mode; rules-only caches are not valid.");
@@ -290,10 +307,15 @@ function contextWordForToken(token) {
   return result.replacements?.length === 1 ? result.replacements[0].word : "";
 }
 
-// rules+whisper is the popup's "Whisper first"; rules-first leaves unambiguous rule
-// fills alone and asks Whisper only about the rest.
-function shouldTranscribeToken(token, mode) {
-  if (mode === "rules-first") return !token.deterministicWord || Boolean(token.deterministicAmbiguous);
+// rules+whisper is the popup's "Whisper first"; rules-first leaves high-confidence text
+// fills alone (or unambiguous rules without a text model) and asks Whisper about the rest.
+function shouldTranscribeToken(token, mode, textPrediction) {
+  if (mode === "rules-first") {
+    if (textPrediction) {
+      return !textModel.decideRulesFirstSkip(textPrediction, token.deterministicWord, token.deterministicAmbiguous);
+    }
+    return !token.deterministicWord || Boolean(token.deterministicAmbiguous);
+  }
   return mode === "whisper-only" || mode === "rules+whisper";
 }
 
@@ -320,9 +342,13 @@ function ruleQualityGate(metric) {
   const evidencePassed = support >= minimumSupport && metric.creatorCount >= 2;
   const deterministicMinimumPrecision = candidateCount === 1
     ? minimumPrecision : candidateCount === 2 ? 0.90 : candidateCount === 3 ? 0.95 : 0.97;
+  const deterministicSupport = metric.deterministicAttemptedCount ?? support;
+  const deterministicCreators = metric.deterministicCreatorCount ?? metric.creatorCount;
+  const deterministicPrecision = metric.deterministicPrecision ?? metric.precision;
+  const deterministicEvidencePassed = deterministicSupport >= minimumSupport && deterministicCreators >= 2;
   return {
     passed: evidencePassed && score >= minimumPrecision,
-    deterministicPassed: evidencePassed && metric.precision >= deterministicMinimumPrecision,
+    deterministicPassed: deterministicEvidencePassed && deterministicPrecision >= deterministicMinimumPrecision,
     score,
     minimumSupport,
     minimumPrecision,
@@ -477,9 +503,10 @@ function classifyResult(result) {
 // slot's prefix is the caption heard since the window start (see scoreSlots).
 const WINDOW_SECONDS = 30;
 
-async function windowedAudioDecisions(args, audio, tokens, getTranscriber) {
+async function windowedAudioDecisions(args, audio, tokens, getTranscriber, textPredictions = null) {
   const decisions = new Map();
   const ordered = [...tokens].sort((left, right) => left.timeSeconds - right.timeSeconds);
+  const useTextProbs = args.mode === "rules-first" && Boolean(args.acousticHeadModel) && Boolean(textPredictions);
   for (let index = 0; index < ordered.length;) {
     const start = Math.max(0, ordered[index].timeSeconds - args.before);
     const group = [];
@@ -490,12 +517,16 @@ async function windowedAudioDecisions(args, audio, tokens, getTranscriber) {
     const { transformers, asr } = await getTranscriber();
     const end = group[group.length - 1].timeSeconds + args.after;
     const pcm = pcmSlice(audio, start + args.shift, end - start);
-    const scored = await decision.scoreSlots(transformers, asr, pcm, rules.ALLOWED_WORDS, group.map((token) => ({
-      tokenIndex: token.tokenIndex,
-      prefix: (token.precedingWords || []).filter((word) => word.time >= start),
-      nextWord: token.nextWord,
-      time: token.timeSeconds - start
-    })), { acousticHead: args.acousticHeadModel });
+    const scored = await decision.scoreSlots(transformers, asr, pcm, rules.ALLOWED_WORDS, group.map((token) => {
+      const textPred = useTextProbs ? textPredictions.get(token.tokenIndex) : null;
+      return {
+        tokenIndex: token.tokenIndex,
+        prefix: (token.precedingWords || []).filter((word) => word.time >= start),
+        nextWord: token.nextWord,
+        time: token.timeSeconds - start,
+        textProbs: textPred && textPred.probs ? Array.from(textPred.probs) : undefined
+      };
+    }), { acousticHead: args.acousticHeadModel });
     group.forEach((token, slot) => decisions.set(token.tokenIndex, scored[slot]));
   }
   return decisions;
@@ -557,12 +588,30 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
     : new Map();
   const selectedTokens = args.limit > 0 ? tokens.slice(0, args.limit) : tokens;
   const timelineIndex = new Map(timedData.timeline.map((event, index) => [event.eventIndex, index]));
+  const textPredictions = new Map();
+  if (args.textModelModel && args.rulesScoring === "strict" &&
+      (args.mode === "rules-only" || args.mode === "rules-first")) {
+    const prepared = textModel.prepareTrack(timedData.timeline.map((event) => event.text));
+    const aligned = prepared.blankOffsets.length === tokens.length;
+    for (const token of selectedTokens) {
+      let pred = aligned ? textModel.scoreAt(args.textModelModel, prepared, token.tokenIndex) : null;
+      if (!pred) {
+        const ctx = textModel.prepareTrack(token.rawContext || token.context || "");
+        pred = ctx.blankOffsets.length ? textModel.scoreAt(args.textModelModel, ctx, 0) : null;
+      }
+      if (pred) textPredictions.set(token.tokenIndex, { word: pred.word, p: pred.p, probs: pred.probs });
+    }
+  }
   let audioDecisions;
   try {
     audioDecisions = await windowedAudioDecisions(args, audio, selectedTokens.filter((token) =>
-      shouldTranscribeToken(token, args.mode) && !(cachedResults && cachedResults.get(token.tokenIndex))), getTranscriber);
+      shouldTranscribeToken(token, args.mode, textPredictions.get(token.tokenIndex)) &&
+      !(cachedResults && cachedResults.get(token.tokenIndex))), getTranscriber, textPredictions);
   } catch (error) {
     if (error.code !== "NO_AUDIO_COVERAGE") throw error;
+    if (args.creatorSplit === "test") {
+      throw new Error(`Prospective test evaluation cannot drop incomplete-audio fixture ${fixture.name}: ${error.message}`);
+    }
     // Incomplete or invalid audio skips this fixture instead of aborting the whole run.
     return { name: fixture.name, skipped: true, reason: "incomplete audio coverage", audio, tokenCount: tokens.length };
   }
@@ -573,25 +622,41 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
     const reviewContext = reviewContextForToken(timedData.timeline, token, args.contextEvents, timelineIndex);
     const candidateWords = args.mode === "rules-only" ? token.deterministicCandidates : [];
     const anyCandidate = args.rulesScoring === "any-candidate";
-    const hybridRuleWord = args.mode === "rules+whisper" || args.mode === "rules-first"
-      ? token.deterministicWord || contextWordForToken(token) : "";
-    const hybridRuleSource = token.deterministicWord ? "deterministic" : "context";
+    const expected = expectedByToken.has(token.tokenIndex) ? [expectedByToken.get(token.tokenIndex)] : [];
+    const textPred = textPredictions.get(token.tokenIndex) || null;
+    const textRulesPick = textPred
+      ? textModel.decideRulesOnly(textPred, token.deterministicWord, token.deterministicAmbiguous) : null;
+    const hybridRuleWord = args.mode === "rules-first" && textPred
+      ? (textRulesPick ? rules.formatWordCase(textRulesPick.word, token.context) : "")
+      : args.mode === "rules+whisper" || args.mode === "rules-first"
+        ? token.deterministicWord || contextWordForToken(token) : "";
+    const hybridRuleSource = args.mode === "rules-first" && textPred
+      ? (textRulesPick ? textRulesPick.evidence : "none")
+      : token.deterministicWord ? "deterministic" : "context";
     const reusable = reusableResults && reusableResults.get(token.tokenIndex);
-    if (args.mode === "rules-only" && reusable && reusable.context === token.context &&
+    if (args.mode === "rules-only" && !textPred && reusable && reusable.context === token.context &&
         reusable.reviewContext === reviewContext && reusable.word === token.deterministicWord &&
         reusable.ruleTemplate === (token.deterministicRuleTemplate || "") &&
         (reusable.ruleId || "") === (token.deterministicRuleId || "") &&
         reusable.ruleTier === (token.deterministicTier || "") &&
         reusable.candidateScoring === anyCandidate &&
+        JSON.stringify(reusable.expected || []) === JSON.stringify(expected) &&
         JSON.stringify(reusable.candidates || []) === JSON.stringify(candidateWords)) {
       results.push(reusable);
       reusedSlotCount += 1;
       continue;
     }
-    const transcribe = shouldTranscribeToken(token, args.mode);
+    const transcribe = shouldTranscribeToken(token, args.mode, textPred);
     let audioDecision = null;
-    let chosen = { word: token.deterministicWord, evidence: "deterministic" };
-    if (transcribe) {
+    let chosen = { word: token.deterministicWord, evidence: anyCandidate ? "any-candidate" : "deterministic" };
+    if (textPred && !transcribe) {
+      const pick = args.mode === "rules-first"
+        ? textModel.decideRulesFirstSkip(textPred, token.deterministicWord, token.deterministicAmbiguous)
+        : textRulesPick;
+      chosen = pick
+        ? { word: rules.formatWordCase(pick.word, token.context), evidence: pick.evidence }
+        : { word: "", evidence: "none" };
+    } else if (transcribe) {
       const cached = cachedResults && cachedResults.get(token.tokenIndex);
       if (cached) {
         audioDecision = { word: cached.audioWord || "", evidence: cached.audioEvidence, score: cached.audioScore };
@@ -606,7 +671,6 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
         ? decision.arbitrateHybridResolution(hybridRuleWord, audioDecision, hybridRuleSource) || {}
         : audioDecision;
     }
-    const expected = expectedByToken.has(token.tokenIndex) ? [expectedByToken.get(token.tokenIndex)] : [];
     const attempted = anyCandidate ? candidateWords.length > 0 : Boolean(chosen.word);
     const correct = anyCandidate
       ? candidateWords.some((word) => isCorrect(word, expected, token.context))
@@ -625,6 +689,7 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
       ruleTemplate: token.deterministicRuleTemplate || "",
       ruleId: token.deterministicRuleId || "",
       ruleTier: token.deterministicTier || "",
+      deterministicWord: token.deterministicWord || "",
       source: chosen.evidence,
       expected,
       correct
@@ -662,7 +727,7 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
     attemptedCount: results.filter((result) => result.attempted).length,
     correctCount: scored.filter((result) => result.correct).length,
     reusedSlotCount,
-    contentFingerprint: contentFingerprint(`${body}\n${manualBody}`),
+    contentFingerprint: fixtureContentFingerprint(body, manualBody, fixture.expectedByToken),
     rulesFingerprint: rulesFingerprint(),
     results
   };
@@ -693,6 +758,18 @@ function contentFingerprint(text) {
   return (hash >>> 0).toString(36);
 }
 
+function normalizedExpectedByToken(expectedByToken) {
+  if (!expectedByToken || typeof expectedByToken !== "object") return "";
+  const entries = Object.entries(expectedByToken)
+    .sort(([left], [right]) => Number(left) - Number(right) || left.localeCompare(right));
+  return entries.length ? JSON.stringify(entries) : "";
+}
+
+function fixtureContentFingerprint(censored, uncensored, expectedByToken) {
+  const labels = normalizedExpectedByToken(expectedByToken);
+  return contentFingerprint(labels ? `${censored}\n${uncensored}\n${labels}` : `${censored}\n${uncensored}`);
+}
+
 function fixtureFingerprint(fixturesPath, fixture, censoredBody) {
   let censored;
   let uncensored = "";
@@ -710,7 +787,7 @@ function fixtureFingerprint(fixturesPath, fixture, censoredBody) {
       // An unpaired fixture has an empty manual side.
     }
   }
-  return contentFingerprint(`${censored}\n${uncensored}`);
+  return fixtureContentFingerprint(censored, uncensored, fixture.expectedByToken);
 }
 
 // Hash bytes, including source-end evidence: paths/size/mtime alone are not audio identity.
@@ -783,9 +860,18 @@ function rulesEngineFingerprint() {
 function decisionFingerprint() {
   return contentFingerprint([
     fs.readFileSync(path.join(root, "src", "whisper-local.js"), "utf8"),
+    fs.readFileSync(path.join(root, "src", "timedtext.js"), "utf8"),
+    fs.readFileSync(path.join(__dirname, "evaluation-alignment.js"), "utf8"),
+    allowedExpectedWords,
     contextWordForToken, shouldTranscribeToken, windowedAudioDecisions,
     evaluateFixture, isCorrect, classifyResult
   ].map((value) => String(value)).join("\n"));
+}
+
+function textModelFingerprint(file = "src/models/text-model.bin") {
+  if (!file || file === "none") return "";
+  return contentFingerprint(fs.readFileSync(resolvePath(file)).toString("base64") +
+    fs.readFileSync(path.join(root, "src", "text-model.js"), "utf8"));
 }
 
 function modelArtifactsFingerprint(model) {
@@ -963,30 +1049,59 @@ function summarize(fixtures) {
   fixtures.forEach((fixture) => {
     (fixture.results || []).forEach((result) => {
       if (!result.ruleId || !result.expected.length) return;
-      const attempted = result.attempted ?? Boolean(result.word);
+      const deterministicOutcome = !result.candidateScoring &&
+        (result.source === undefined || result.source === "deterministic");
+      const ruleFirstChoice = result.deterministicWord ||
+        (result.candidates && result.candidates[0]) ||
+        (deterministicOutcome ? result.word : "");
+      const ruleAttempted = Boolean(ruleFirstChoice);
+      const ruleCorrect = ruleAttempted && isCorrect(ruleFirstChoice, result.expected, result.context || "");
+      const candidateCorrect = (result.candidates || []).some((candidate) => (
+        isCorrect(candidate, result.expected, result.context)
+      ));
       const bucket = ruleMetrics[result.ruleId] || {
         ruleId: result.ruleId, template: result.ruleTemplate,
         tier: result.ruleTier, matchedCount: 0, attemptedCount: 0, correctCount: 0,
-        candidateCorrectCount: 0, candidateCount: 0, creators: new Set(), pairClasses: {}
+        deterministicAttemptedCount: 0, deterministicCorrectCount: 0,
+        candidateCorrectCount: 0, candidateCount: 0, creators: new Set(),
+        deterministicCreators: new Set(), pairClasses: {}
       };
       const pairClass = fixture.pairClass || "unknown";
       const pairBucket = bucket.pairClasses[pairClass] || {
-        matchedCount: 0, attemptedCount: 0, correctCount: 0
+        matchedCount: 0, attemptedCount: 0, correctCount: 0,
+        deterministicAttemptedCount: 0, deterministicCorrectCount: 0,
+        candidateCorrectCount: 0, creators: new Set(), deterministicCreators: new Set()
       };
       bucket.matchedCount += 1;
       bucket.candidateCount = Math.max(bucket.candidateCount, (result.candidates || []).length);
-      if (fixture.creator && fixture.creator !== "unknown") bucket.creators.add(fixture.creator);
-      if ((result.candidates || []).some((candidate) => (
-        isCorrect(candidate, result.expected, result.context)
-      ))) bucket.candidateCorrectCount += 1;
+      if (fixture.creator && fixture.creator !== "unknown") {
+        bucket.creators.add(fixture.creator);
+        pairBucket.creators.add(fixture.creator);
+      }
+      if (candidateCorrect) {
+        bucket.candidateCorrectCount += 1;
+        pairBucket.candidateCorrectCount += 1;
+      }
       pairBucket.matchedCount += 1;
-      if (attempted) {
+      if (ruleAttempted) {
         bucket.attemptedCount += 1;
         pairBucket.attemptedCount += 1;
+        if (deterministicOutcome) {
+          bucket.deterministicAttemptedCount += 1;
+          pairBucket.deterministicAttemptedCount += 1;
+          if (fixture.creator && fixture.creator !== "unknown") {
+            bucket.deterministicCreators.add(fixture.creator);
+            pairBucket.deterministicCreators.add(fixture.creator);
+          }
+        }
       }
-      if (result.correct) {
+      if (ruleCorrect) {
         bucket.correctCount += 1;
         pairBucket.correctCount += 1;
+        if (deterministicOutcome) {
+          bucket.deterministicCorrectCount += 1;
+          pairBucket.deterministicCorrectCount += 1;
+        }
       }
       bucket.pairClasses[pairClass] = pairBucket;
       ruleMetrics[result.ruleId] = bucket;
@@ -994,16 +1109,42 @@ function summarize(fixtures) {
   });
   Object.values(ruleMetrics).forEach((bucket) => {
     bucket.precision = bucket.attemptedCount ? bucket.correctCount / bucket.attemptedCount : 0;
+    bucket.deterministicPrecision = bucket.deterministicAttemptedCount
+      ? bucket.deterministicCorrectCount / bucket.deterministicAttemptedCount : 0;
     bucket.candidateCount = bucket.candidateCount || 1;
     bucket.candidatePrecision = bucket.matchedCount
       ? bucket.candidateCorrectCount / bucket.matchedCount : 0;
     bucket.creatorCount = bucket.creators.size;
-    bucket.qualityGate = ruleQualityGate(bucket);
+    bucket.deterministicCreatorCount = bucket.deterministicCreators.size;
     delete bucket.creators;
+    delete bucket.deterministicCreators;
     Object.values(bucket.pairClasses).forEach((pairBucket) => {
       pairBucket.precision = pairBucket.attemptedCount
         ? pairBucket.correctCount / pairBucket.attemptedCount : 0;
+      pairBucket.deterministicPrecision = pairBucket.deterministicAttemptedCount
+        ? pairBucket.deterministicCorrectCount / pairBucket.deterministicAttemptedCount : 0;
+      pairBucket.candidatePrecision = pairBucket.matchedCount
+        ? pairBucket.candidateCorrectCount / pairBucket.matchedCount : 0;
+      pairBucket.creatorCount = pairBucket.creators.size;
+      pairBucket.deterministicCreatorCount = pairBucket.deterministicCreators.size;
+      delete pairBucket.creators;
+      delete pairBucket.deterministicCreators;
+      pairBucket.qualityGate = ruleQualityGate({
+        template: bucket.template,
+        matchedCount: pairBucket.matchedCount,
+        candidateCount: bucket.candidateCount,
+        precision: pairBucket.precision,
+        candidatePrecision: pairBucket.candidatePrecision,
+        creatorCount: pairBucket.creatorCount,
+        deterministicAttemptedCount: pairBucket.deterministicAttemptedCount,
+        deterministicPrecision: pairBucket.deterministicPrecision,
+        deterministicCreatorCount: pairBucket.deterministicCreatorCount
+      });
     });
+    const pairClassNames = Object.keys(bucket.pairClasses);
+    bucket.qualityGate = pairClassNames.length === 1
+      ? bucket.pairClasses[pairClassNames[0]].qualityGate
+      : { ...ruleQualityGate(bucket), passed: false, deterministicPassed: false, mixedPairClasses: true };
   });
   return {
     fixtureCount: fixtures.filter((fixture) => !fixture.skipped).length,
@@ -1113,10 +1254,16 @@ async function main(argv = process.argv.slice(2)) {
   // --acousticHead <file> (default: the shipped head, as the extension runs it; "none" turns it off):
   // fuses with the decoder (file with fusion parameters) or fills its uncertain slots (without them).
   if (args.acousticHead === "none") args.acousticHead = "";
+  if (args.textModel === "none") args.textModel = "";
   const transcriptGenerationFingerprintValue = args.mode === "rules-only"
     ? "" : transcriptGenerationFingerprint(args.model, args.acousticHead);
   args.acousticHeadModel = transcriptGenerationFingerprintValue && args.acousticHead
     ? acousticHead.parse(fs.readFileSync(resolvePath(args.acousticHead))) : null;
+  const useTextModel = args.rulesScoring === "strict" &&
+    (args.mode === "rules-only" || args.mode === "rules-first") && Boolean(args.textModel);
+  args.textModelModel = useTextModel
+    ? textModel.parse(fs.readFileSync(resolvePath(args.textModel))) : null;
+  const textModelFingerprintValue = useTextModel ? textModelFingerprint(args.textModel) : "";
   if (cachedReport) validateTranscriptCache(cachedReport, args, transcriptGenerationFingerprintValue);
   const cachedByFixture = new Map((cachedReport?.fixtures || [])
     .map((fixture) => [fixture.name, fixture]));
@@ -1152,6 +1299,7 @@ async function main(argv = process.argv.slice(2)) {
     reuseReport.creatorSplit === args.creatorSplit &&
     reuseReport.unpairedMinBlanks === args.unpairedMinBlanks &&
     reuseReport.decisionFingerprint === decisionFingerprintValue &&
+    (reuseReport.textModelFingerprint || "") === textModelFingerprintValue &&
     (args.mode === "rules-only" || reuseReport.transcriptGenerationFingerprint === transcriptGenerationFingerprintValue);
   const reusedByName = new Map((reuseCompatible && reuseReport.fixtures || [])
     .map((fixture) => [fixture.name, fixture]));
@@ -1184,11 +1332,13 @@ async function main(argv = process.argv.slice(2)) {
     provenanceReports: reportPaths.map((file) => path.relative(root, file)),
     unpairedMinBlanks: args.unpairedMinBlanks,
     whisperModel: whisperModel(args.model).name,
-    acousticHead: args.acousticHead
+    acousticHead: args.acousticHead,
+    textModel: useTextModel ? args.textModel : ""
   };
   const reportFingerprints = {
     rulesFingerprint: fingerprint, rulesAuxFingerprint: auxiliaryFingerprint,
     rulesEngineFingerprint: engineFingerprint, decisionFingerprint: decisionFingerprintValue,
+    textModelFingerprint: textModelFingerprintValue,
     transcriptGenerationFingerprint: transcriptGenerationFingerprintValue, ruleSignature: signature
   };
 
@@ -1268,6 +1418,11 @@ async function main(argv = process.argv.slice(2)) {
 
   const summary = summarize(fixtures);
   if (args.creatorSplit === "test") {
+    const dropped = fixtures.filter((fixture) => fixture.skipped &&
+      ["incomplete audio coverage", "missing audio", "missing captions"].includes(fixture.reason));
+    if (dropped.length) {
+      throw new Error(`Prospective test evaluation cannot drop fixtures (${dropped.map((f) => `${f.name}: ${f.reason}`).join(", ")}).`);
+    }
     const validity = validateProspectiveSummary(summary, creatorManifest.manifest);
     if (!validity.valid) {
       throw new Error(`Prospective test requires at least ${validity.minimumCreators} scored creators and ` +
@@ -1334,6 +1489,7 @@ module.exports = {
   ruleQualityGate,
   rulesEngineFingerprint,
   decisionFingerprint,
+  textModelFingerprint,
   transcriptGenerationFingerprint,
   rulesFingerprint,
   creatorMacro,

@@ -3,18 +3,18 @@
 
   var runtime = globalThis.browser || globalThis.chrome;
   var storage = runtime.storage.local;
-  // Measured on 154 English videos from creators the rules were not tuned on (frozen 2026-09-20
-  // set, with 345 human audio labels; approximate percentages).
+  // Only show percentages with current matching evidence (frozen 154-video set for unchanged
+  // decoder-only Whisper; modes updated in 1.6.4 show "Not measured" until re-benchmarked).
   var MODES = [
-    { id: "rules", title: "Rules only", precision: "Up to 82%", coverage: "Up to 39%", cpu: "Minimal",
+    { id: "rules", title: "Rules only", cpu: "Minimal",
       description: "Fill words from caption context instantly. Uncertain slots stay hidden." },
-    { id: "rules-first", title: "Rules first", precision: "Up to 89%", coverage: "Up to 87%", cpu: "Moderate",
+    { id: "rules-first", title: "Rules first", cpu: "Moderate",
       description: "Rules fill what they can; local Whisper listens only to the rest." },
     { id: "auto", title: "Automatic",
       description: "Whisper first on devices fast enough for it, Rules first otherwise." },
-    { id: "whisper-first", title: "Whisper first", precision: "Up to 97%", coverage: "Up to 95%", cpu: "High",
+    { id: "whisper-first", title: "Whisper first", cpu: "High",
       description: "Whisper checks every slot; a rule word already shown stays on screen." },
-    { id: "whisper", title: "Whisper only", precision: "Up to 97%", coverage: "Up to 95%", cpu: "High",
+    { id: "whisper", title: "Whisper only", cpu: "High",
       decoderOnly: { precision: "Up to 97%", coverage: "Up to 90%" },
       description: "Only local Whisper audio recognition; no context rules." }
   ];
@@ -60,8 +60,8 @@
     element("modeDescription").textContent = mode.description;
     element("modeCurrent").hidden = mode.id !== "auto";
     element("modeCurrent").textContent = "Next video: " + used.title + (current.measured ? "" : " (measuring)");
-    element("modePrecision").textContent = metrics ? metrics.precision : "Not measured";
-    element("modeCoverage").textContent = metrics ? metrics.coverage : "Not measured";
+    element("modePrecision").textContent = metrics && metrics.precision ? metrics.precision : "Not measured";
+    element("modeCoverage").textContent = metrics && metrics.coverage ? metrics.coverage : "Not measured";
     element("modeCpu").textContent = used.cpu;
     // The sound check only runs where Whisper does.
     element("acousticHead").disabled = used.id === "rules";

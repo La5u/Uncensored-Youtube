@@ -141,7 +141,62 @@ function distanceToEvent(time, event) {
   return 0;
 }
 
-function bestAlignment(tokens, occurrences, maxDrift) {
+const SIBLING_BLANK = "…";
+
+function isVisibleSwearOccurrence(token, occurrence, manualTokens) {
+  if (occurrence.contextIndex === undefined || !manualTokens || !manualTokens.length) return false;
+  const parts = String(token.rawContext || token.context || "").split(/\[\s*__\s*\]/u);
+  if (parts.length < 2) return false;
+  const left = contextWords(parts[0]).slice(-10);
+  const right = contextWords(parts[1]).slice(0, 10);
+  const leftMatches = [];
+  left.forEach((value, index) => {
+    if (tokenLabel(value) === occurrence.word) leftMatches.push(index);
+  });
+  const rightMatches = [];
+  right.forEach((value, index) => {
+    if (tokenLabel(value) === occurrence.word) rightMatches.push(index);
+  });
+  if (!leftMatches.length && !rightMatches.length) return false;
+
+  const idx = occurrence.contextIndex;
+  const beforeOcc = manualTokens.slice(Math.max(0, idx - 15), idx).map((item) => item.value);
+  const afterOcc = manualTokens.slice(idx + 1, idx + 16).map((item) => item.value);
+  const blankLeftExact = suffixMatches(left, beforeOcc);
+  const blankRightExact = prefixMatches(right, afterOcc);
+  const blankScore = 5 * (blankLeftExact + blankRightExact)
+    + lcs(left, beforeOcc) + lcs(right, afterOcc)
+    + (blankLeftExact && blankRightExact ? 3 : 0);
+
+  let bestVisibleScore = -1;
+  for (const j of leftMatches) {
+    const visLeft = left.slice(0, j);
+    const visRight = left.slice(j + 1);
+    const postBlankSlice = afterOcc.slice(visRight.length + 1);
+    const visLeftExact = suffixMatches(visLeft, beforeOcc);
+    const visRightExact = prefixMatches(visRight, afterOcc);
+    const postBlankExact = prefixMatches(right, postBlankSlice);
+    const score = 5 * (visLeftExact + visRightExact + postBlankExact)
+      + lcs(visLeft, beforeOcc) + lcs(visRight, afterOcc) + lcs(right, postBlankSlice)
+      + (visLeftExact && (visRightExact || postBlankExact) ? 3 : 0);
+    if (score > bestVisibleScore) bestVisibleScore = score;
+  }
+  for (const j of rightMatches) {
+    const visBefore = right.slice(0, j);
+    const visAfter = right.slice(j + 1);
+    const preBlankSlice = beforeOcc.slice(0, Math.max(0, beforeOcc.length - visBefore.length - 1));
+    const visBeforeExact = suffixMatches(visBefore, beforeOcc);
+    const visAfterExact = prefixMatches(visAfter, afterOcc);
+    const preBlankExact = suffixMatches(left, preBlankSlice);
+    const score = 5 * (visBeforeExact + visAfterExact + preBlankExact)
+      + lcs(visBefore, beforeOcc) + lcs(visAfter, afterOcc) + lcs(left, preBlankSlice)
+      + ((visBeforeExact || preBlankExact) && visAfterExact ? 3 : 0);
+    if (score > bestVisibleScore) bestVisibleScore = score;
+  }
+  return bestVisibleScore >= blankScore;
+}
+
+function bestAlignment(tokens, occurrences, maxDrift, manualTokens) {
   const rows = Array.from({ length: tokens.length + 1 }, () => Array(occurrences.length + 1));
   rows[0][0] = { matches: 0, cost: 0, previous: null };
 
@@ -158,7 +213,8 @@ function bestAlignment(tokens, occurrences, maxDrift) {
       if (row < tokens.length) keep(row + 1, column, { ...cell, previous: [row, column, "token"] });
       if (column < occurrences.length) keep(row, column + 1, { ...cell, previous: [row, column, "word"] });
       if (row < tokens.length && column < occurrences.length
-        && distanceToEvent(tokens[row].timeSeconds, occurrences[column]) <= maxDrift) {
+        && distanceToEvent(tokens[row].timeSeconds, occurrences[column]) <= maxDrift
+        && !isVisibleSwearOccurrence(tokens[row], occurrences[column], manualTokens)) {
         keep(row + 1, column + 1, {
           matches: cell.matches + 1,
           cost: cell.cost + Math.abs(tokens[row].timeSeconds - occurrences[column].proxyTime),
@@ -188,22 +244,37 @@ function lexicalWords(text) {
     .match(/[a-z0-9]+(?:'[a-z0-9]+)*/g) || [];
 }
 
+function contextWords(text) {
+  return String(text || "").toLowerCase().replaceAll("’", "'")
+    .match(/…|[a-z0-9]+(?:'[a-z0-9]+)*/g) || [];
+}
+
 function suffixMatches(left, right) {
   let count = 0;
-  while (count < left.length && count < right.length
-    && left[left.length - count - 1] === right[right.length - count - 1]) count += 1;
+  for (let offset = 0; offset < left.length && offset < right.length; offset += 1) {
+    const token = left[left.length - offset - 1];
+    if (token === SIBLING_BLANK) continue;
+    if (token !== right[right.length - offset - 1]) break;
+    count += 1;
+  }
   return count;
 }
 
 function prefixMatches(left, right) {
   let count = 0;
-  while (count < left.length && count < right.length && left[count] === right[count]) count += 1;
+  for (let offset = 0; offset < left.length && offset < right.length; offset += 1) {
+    const token = left[offset];
+    if (token === SIBLING_BLANK) continue;
+    if (token !== right[offset]) break;
+    count += 1;
+  }
   return count;
 }
 
 function lcs(left, right) {
   const row = Array(right.length + 1).fill(0);
   left.forEach((value) => {
+    if (value === SIBLING_BLANK) return;
     let diagonal = 0;
     for (let index = 1; index <= right.length; index += 1) {
       const previous = row[index];
@@ -218,9 +289,9 @@ function lcs(left, right) {
 
 function contextProposal(token, manualTokens) {
   const parts = String(token.context || "").split(/\[\s*__\s*\]/u);
-  const left = lexicalWords(parts[0]).slice(-10);
-  const right = lexicalWords(parts[1]).slice(0, 10);
-  if (!left.length || !right.length) return null;
+  const left = contextWords(parts[0]).slice(-10);
+  const right = contextWords(parts[1]).slice(0, 10);
+  if (!left.some((w) => w !== SIBLING_BLANK) || !right.some((w) => w !== SIBLING_BLANK)) return null;
 
   const candidates = manualTokens.flatMap((candidate, index) => {
     const distance = distanceToEvent(token.timeSeconds, candidate);
@@ -296,7 +367,7 @@ function align(tokens, manualEvents, expectedByToken) {
     contextIndex: event.contextIndexes ? event.contextIndexes[index] : undefined,
     proxyTime: event.start + (event.end - event.start) * (index + 0.5) / event.words.length
   })));
-  const alignments = ALIGNMENT_DRIFTS.map((drift) => bestAlignment(tokens, occurrences, drift));
+  const alignments = ALIGNMENT_DRIFTS.map((drift) => bestAlignment(tokens, occurrences, drift, manualTokens));
   const stable = [...alignments[0]].filter(([tokenIndex, match]) => (
     alignments.every((alignment) => alignment.get(tokenIndex)?.word === match.word)
   ));
@@ -312,17 +383,28 @@ function align(tokens, manualEvents, expectedByToken) {
     .filter((index) => index !== undefined)));
   const protectedTokens = new Set(Object.keys(expectedByToken || {}).map(Number));
   Object.entries(expectedByToken || {}).forEach(([tokenIndex, words]) => {
-    expected.set(Number(tokenIndex), words[0]);
+    const index = Number(tokenIndex);
+    const previousWord = expected.get(index);
+    expected.set(index, words[0]);
+    if (previousWord !== undefined && previousWord !== words[0]) {
+      const previousContext = contextIndexByToken.get(index);
+      if (previousContext !== undefined) {
+        contextIndexByToken.delete(index);
+        usedOccurrences.delete(previousContext);
+      }
+    }
   });
   // Prefer a unique two-sided lexical match over timing alone. This prevents a
   // visible swear near the blank from being reused as the hidden label.
   const proposals = tokens
+    .filter((token) => !protectedTokens.has(token.tokenIndex))
     .map((token) => ({ token, proposal: contextProposal(token, manualTokens) }))
     .filter(({ proposal }) => proposal)
     .sort((left, right) => right.proposal.score - left.proposal.score);
   const proposalByToken = new Map(proposals.map(({ token, proposal }) => [token.tokenIndex, proposal]));
   proposals
     .forEach(({ token, proposal }) => {
+      if (protectedTokens.has(token.tokenIndex)) return;
       const previousIndex = contextIndexByToken.get(token.tokenIndex);
       const displaced = [...contextIndexByToken].find(([tokenIndex, contextIndex]) => (
         tokenIndex !== token.tokenIndex && contextIndex === proposal.contextIndex
@@ -347,22 +429,23 @@ function align(tokens, manualEvents, expectedByToken) {
       ...token,
       timeSeconds: token.timeSeconds + offset
     }));
-    const shifted = ALIGNMENT_DRIFTS.map((drift) => bestAlignment(shiftedTokens, occurrences, drift));
+    const shifted = ALIGNMENT_DRIFTS.map((drift) => bestAlignment(shiftedTokens, occurrences, drift, manualTokens));
     const stableShifted = [...shifted[0]].filter(([tokenIndex, match]) => shifted.every((alignment) => (
       alignment.get(tokenIndex)?.occurrenceIndex === match.occurrenceIndex
     )));
     const conflicts = stableShifted.some(([tokenIndex, match]) => (
-      expected.has(tokenIndex) && expected.get(tokenIndex) !== match.word
+      expected.has(tokenIndex) && !protectedTokens.has(tokenIndex) && expected.get(tokenIndex) !== match.word
     ));
     if (!conflicts) stableShifted.forEach(([tokenIndex, match]) => {
       const occurrence = occurrences[match.occurrenceIndex];
-      if (expected.has(tokenIndex) || usedOccurrences.has(occurrence.contextIndex)) return;
+      if (protectedTokens.has(tokenIndex) || expected.has(tokenIndex) || usedOccurrences.has(occurrence.contextIndex)) return;
       expected.set(tokenIndex, match.word);
       contextIndexByToken.set(tokenIndex, occurrence.contextIndex);
       usedOccurrences.add(occurrence.contextIndex);
     });
   }
   tokens.forEach((token) => {
+    if (protectedTokens.has(token.tokenIndex)) return;
     const word = expected.get(token.tokenIndex);
     const context = String(token.context || "").toLowerCase();
     const normalized = normalizeCompoundLabel(word, context);

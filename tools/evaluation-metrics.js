@@ -8,8 +8,13 @@ const metricsPath = path.join(root, "docs", "evaluation-metrics.json");
 const readmePath = path.join(root, "README.md");
 const start = "<!-- evaluation-metrics:start -->";
 const end = "<!-- evaluation-metrics:end -->";
-const fingerprintKeys = ["rulesFingerprint", "rulesAuxFingerprint", "rulesEngineFingerprint"];
+const defaultAcousticHead = "src/models/acoustic-head-cnn.bin";
+const defaultTextModel = "src/models/text-model.bin";
+const rulesFingerprintKeys = ["rulesFingerprint", "rulesAuxFingerprint", "rulesEngineFingerprint"];
+const extraFingerprintKeys = ["decisionFingerprint", "transcriptGenerationFingerprint", "textModelFingerprint"];
+const fingerprintKeys = [...rulesFingerprintKeys, ...extraFingerprintKeys];
 const heldOutStatuses = new Set(["held-out-validation", "held-out-test"]);
+const disallowedProspectiveSkipReasons = new Set(["incomplete audio coverage", "missing audio", "missing captions"]);
 
 function load(file = metricsPath) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -31,12 +36,29 @@ function currentFingerprints() {
   return {
     rulesFingerprint: evaluator.rulesFingerprint(),
     rulesAuxFingerprint: evaluator.auxiliaryRulesFingerprint(),
-    rulesEngineFingerprint: evaluator.rulesEngineFingerprint()
+    rulesEngineFingerprint: evaluator.rulesEngineFingerprint(),
+    decisionFingerprint: evaluator.decisionFingerprint(),
+    transcriptGenerationFingerprint: evaluator.transcriptGenerationFingerprint("", defaultAcousticHead),
+    textModelFingerprint: evaluator.textModelFingerprint(defaultTextModel)
   };
 }
 
+function requiredFingerprintKeys(mode, rulesScoring) {
+  const normalized = normalizeMode(mode);
+  const keys = [...rulesFingerprintKeys, "decisionFingerprint"];
+  if (normalized && normalized !== "rules-only") keys.push("transcriptGenerationFingerprint");
+  if ((normalized === "rules-only" && rulesScoring !== "any-candidate") || normalized === "rules-first") {
+    keys.push("textModelFingerprint");
+  }
+  return keys;
+}
+
 function fingerprintMismatches(source, current = currentFingerprints()) {
-  return fingerprintKeys.filter((key) => source[key] !== current[key]);
+  const keys = new Set(requiredFingerprintKeys(source.mode, source.rulesScoring));
+  for (const key of extraFingerprintKeys) {
+    if (source[key]) keys.add(key);
+  }
+  return [...keys].filter((key) => source[key] !== current[key]);
 }
 
 function normalizeMode(mode) {
@@ -64,7 +86,7 @@ function verifyCreatorManifest(row, source, report) {
 
   if (!claimsManifest) {
     if (heldOut) throw new Error(`Held-out source report for ${row.id} lacks creator manifest provenance.`);
-    return;
+    return null;
   }
   if (!reportManifest || !reportFingerprint) {
     throw new Error(`Source report creator manifest provenance is incomplete for ${row.id}`);
@@ -102,6 +124,105 @@ function verifyCreatorManifest(row, source, report) {
     }
     if (row.status === "held-out-test" && report.prospective !== true) {
       throw new Error(`Held-out test source report for ${row.id} must be prospective.`);
+    }
+  }
+  const prospectiveTest = report.prospective === true || report.creatorSplit === "test" || row.status === "held-out-test";
+  if (prospectiveTest) {
+    if (manifest.manifest.prospective !== true) {
+      throw new Error(`Creator manifest for ${row.id} must be prospective.`);
+    }
+    if (report.pairClass !== "manual-auto") {
+      throw new Error(`Prospective test source report for ${row.id} must use pairClass manual-auto.`);
+    }
+    if (report.rulesScoring !== "strict") {
+      throw new Error(`Prospective test source report for ${row.id} must use strict rulesScoring.`);
+    }
+    if (report.limit != null && report.limit !== 0) {
+      throw new Error(`Prospective test source report for ${row.id} cannot use --limit.`);
+    }
+    if (report.allowUnscored === true) {
+      throw new Error(`Prospective test source report for ${row.id} cannot use allowUnscored.`);
+    }
+    const validity = evaluator.validateProspectiveSummary(report.summary, manifest.manifest);
+    if (!validity.valid) {
+      throw new Error(`Prospective test source report for ${row.id} failed minimum thresholds ` +
+        `(${validity.creatorCount}/${validity.minimumCreators} creators, ${validity.scoredSlots}/${validity.minimumSlots} slots).`);
+    }
+  }
+  return manifest;
+}
+
+function validateFixtureRecords(report, expected, creatorManifest) {
+  if (!Array.isArray(report.fixtures) || !report.fixtures.length) {
+    throw new Error("Report is missing valid fixture records.");
+  }
+  const prospectiveTest = report.prospective === true || report.creatorSplit === "test" ||
+    expected.status === "held-out-test";
+  for (const fixture of report.fixtures) {
+    if (!fixture || typeof fixture !== "object" || typeof fixture.name !== "string" || !fixture.name.trim()) {
+      throw new Error("Invalid fixture record in report.");
+    }
+    if (fixture.skipped !== true) {
+      if (!Array.isArray(fixture.results)) {
+        throw new Error(`Fixture ${fixture.name} is missing results array.`);
+      }
+      for (const result of fixture.results) {
+        if (!result || typeof result !== "object" || !Array.isArray(result.expected) ||
+            typeof result.correct !== "boolean") {
+          throw new Error(`Invalid result record in fixture ${fixture.name}.`);
+        }
+        const anyCandidate = result.candidateScoring === true;
+        const candidates = Array.isArray(result.candidates) ? result.candidates : [];
+        const word = typeof result.word === "string" ? result.word : "";
+        const expectedAttempted = anyCandidate ? candidates.length > 0 : Boolean(word);
+        const expectedCorrect = result.expected.length > 0 && (anyCandidate
+          ? candidates.some((candidate) => evaluator.isCorrect(candidate, result.expected, result.context || ""))
+          : Boolean(word) && evaluator.isCorrect(word, result.expected, result.context || ""));
+        if (typeof result.attempted === "boolean" && result.attempted !== expectedAttempted) {
+          throw new Error(`Invalid attempted flag in fixture ${fixture.name}.`);
+        }
+        if (result.correct !== expectedCorrect) {
+          throw new Error(`Result correctness does not match record in fixture ${fixture.name}.`);
+        }
+      }
+    } else if (prospectiveTest &&
+        (!fixture.reason || disallowedProspectiveSkipReasons.has(fixture.reason))) {
+      throw new Error(`Prospective test report dropped fixture ${fixture.name} (${fixture.reason || "unspecified"}).`);
+    }
+    if (prospectiveTest) {
+      if (!creatorManifest || !evaluator.isProspectiveTestFixture(fixture, creatorManifest)) {
+        throw new Error(`Fixture ${fixture.name} is not a valid prospective test fixture.`);
+      }
+    } else if (report.creatorSplit === "validation" && creatorManifest &&
+        evaluator.creatorSplitForRecord(fixture, creatorManifest) !== "validation") {
+      throw new Error(`Fixture ${fixture.name} does not match the validation creator split.`);
+    }
+  }
+  const recomputed = evaluator.summarize(report.fixtures);
+  const summary = report.summary;
+  for (const key of ["scoredCount", "attemptedCount", "correctCount"]) {
+    if (summary[key] !== recomputed[key]) {
+      throw new Error(`Report summary ${key} does not match fixture records (${summary[key]} != ${recomputed[key]}).`);
+    }
+  }
+  for (const key of ["evaluatedCount", "unscoredCount", "acceptedCount", "scoredAcceptedCount",
+      "unscoredAcceptedCount", "fixtureCount", "skippedFixtureCount"]) {
+    if (summary[key] != null && summary[key] !== recomputed[key]) {
+      throw new Error(`Report summary ${key} does not match fixture records (${summary[key]} != ${recomputed[key]}).`);
+    }
+  }
+  if (summary.creatorMacro) {
+    for (const key of ["creatorCount", "contributingCreatorCount", "attemptedCreatorCount"]) {
+      if (summary.creatorMacro[key] != null && summary.creatorMacro[key] !== recomputed.creatorMacro[key]) {
+        throw new Error(`Report summary creatorMacro.${key} does not match fixture records.`);
+      }
+    }
+  }
+  if (prospectiveTest && creatorManifest) {
+    const validity = evaluator.validateProspectiveSummary(recomputed, creatorManifest.manifest);
+    if (!validity.valid) {
+      throw new Error(`Prospective test fixture records failed minimum thresholds ` +
+        `(${validity.creatorCount}/${validity.minimumCreators} creators, ${validity.scoredSlots}/${validity.minimumSlots} slots).`);
     }
   }
 }
@@ -194,7 +315,12 @@ function validate(data, options = {}) {
           !/^sha256:[a-f0-9]{64}$/u.test(row.source.reportFingerprint) || row.source.complete !== true) {
         throw new Error(`Invalid report provenance for ${row.id}`);
       }
-      if ((strictProvenance || heldOut) && fingerprintKeys.some((key) =>
+      const isStaleDiagnostic = row.status === "diagnostic" && row.diagnostic === true &&
+        (row.stale === true || row.superseded === true);
+      const completenessKeys = heldOut || !isStaleDiagnostic
+        ? requiredFingerprintKeys(row.source.mode || row.mode, row.source.rulesScoring || row.rulesScoring)
+        : rulesFingerprintKeys;
+      if ((strictProvenance || heldOut) && completenessKeys.some((key) =>
         typeof row.source[key] !== "string" || !row.source[key].trim())) {
         throw new Error(`Incomplete evaluator fingerprints for ${row.id}`);
       }
@@ -203,9 +329,8 @@ function validate(data, options = {}) {
       } else {
         verifySourceReport(row);
       }
-      const stale = fingerprintMismatches(row.source, current);
-      if (stale.length && (row.status !== "diagnostic" || row.diagnostic !== true ||
-          !(row.stale === true || row.superseded === true))) {
+      const stale = fingerprintMismatches({ mode: row.mode, rulesScoring: row.rulesScoring, ...row.source }, current);
+      if (stale.length && !isStaleDiagnostic) {
         throw new Error(`${row.id} is stale for ${stale.join(", ")}; mark it stale/superseded diagnostic.`);
       }
     }
@@ -266,7 +391,8 @@ function validateReport(report, expected = {}) {
       summary.acceptedCount != null && summary.acceptedCount !== summary.scoredAcceptedCount + summary.unscoredAcceptedCount) {
     throw new Error("Stale report accepted count.");
   }
-  verifyCreatorManifest({ id: expected.id || "report", status: expected.status }, expected, report);
+  const creatorManifest = verifyCreatorManifest({ id: expected.id || "report", status: expected.status }, expected, report);
+  validateFixtureRecords(report, expected, creatorManifest);
   if (expected.reportFingerprint && expected.actualReportFingerprint &&
       expected.reportFingerprint !== expected.actualReportFingerprint) {
     throw new Error(`Report fingerprint mismatch: ${expected.actualReportFingerprint}`);
@@ -297,10 +423,14 @@ function importReport(file, options = {}) {
     report: path.relative(root, reportPath),
     reportFingerprint: fingerprint,
     mode: report.mode,
+    ...(report.rulesScoring ? { rulesScoring: report.rulesScoring } : {}),
     complete: report.complete,
     rulesFingerprint: report.rulesFingerprint || null,
     rulesAuxFingerprint: report.rulesAuxFingerprint || null,
-    rulesEngineFingerprint: report.rulesEngineFingerprint || null
+    rulesEngineFingerprint: report.rulesEngineFingerprint || null,
+    decisionFingerprint: report.decisionFingerprint || null,
+    transcriptGenerationFingerprint: report.transcriptGenerationFingerprint || null,
+    textModelFingerprint: report.textModelFingerprint || null
   };
   const stale = fingerprintMismatches(source);
   return {
@@ -388,7 +518,10 @@ function importFromCommand(argv, validationOptions = {}) {
     reportFingerprint: expectedReport,
     rulesFingerprint: argument(argv, "--expected-rules-fingerprint"),
     rulesAuxFingerprint: argument(argv, "--expected-rules-aux-fingerprint"),
-    rulesEngineFingerprint: argument(argv, "--expected-rules-engine-fingerprint")
+    rulesEngineFingerprint: argument(argv, "--expected-rules-engine-fingerprint"),
+    decisionFingerprint: argument(argv, "--expected-decision-fingerprint"),
+    transcriptGenerationFingerprint: argument(argv, "--expected-transcript-generation-fingerprint"),
+    textModelFingerprint: argument(argv, "--expected-text-model-fingerprint")
   });
   const data = load();
   const rows = data.rows.filter((existing) => existing.id !== row.id);

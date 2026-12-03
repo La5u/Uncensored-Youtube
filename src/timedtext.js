@@ -10,7 +10,11 @@
 
   var CENSORED_TOKEN_REGEX = rules.CENSORED_TOKEN_REGEX;
   var CENSORED_TOKEN_COUNT_REGEX = new RegExp(rules.CENSORED_TOKEN_REGEX.source, "gu");
-  var SPOKEN_PIECE_REGEX = new RegExp(rules.CENSORED_TOKEN_REGEX.source + "|\\S+", "gu");
+  var CENSORED_TOKEN_EXACT_REGEX = new RegExp("^(?:" + rules.CENSORED_TOKEN_REGEX.source + ")$", "u");
+  var SPOKEN_PIECE_REGEX = new RegExp(
+    rules.CENSORED_TOKEN_REGEX.source + "|(?:(?!" + rules.CENSORED_TOKEN_REGEX.source + ")\\S)+",
+    "gu"
+  );
   // Audio scoring context: timed caption words from the 30 s before a slot (a
   // Whisper window) and the first caption word within 2 s after it.
   var PRECEDING_SECONDS = 30;
@@ -214,7 +218,7 @@
         seg.utf8.replace(SPOKEN_PIECE_REGEX, function collectSpoken(piece, offset) {
           spoken.push({
             word: piece,
-            censored: new RegExp(CENSORED_TOKEN_REGEX.source, "u").test(piece),
+            censored: CENSORED_TOKEN_EXACT_REGEX.test(piece),
             time: tokenTimeSeconds(payload, event, eventIndex, seg, segIndex, offset, eventText, nextEventStarts)
           });
           return piece;

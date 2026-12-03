@@ -33,6 +33,8 @@
   var seekGeneration = 0;
   var observedVideo = null;
   var lastPatchedCaptionText = "";
+  var renderedCaptions = new WeakMap();
+  var retryAudio = new Map();
   var whisperBusy = false;
   var whisperQueueScheduled = false;
   var audioContext = null;
@@ -41,6 +43,11 @@
   var decodingSegmentStarts = new Map();
   var whisperModelState = "idle";
   var whisperWorkerId;
+  var textModelState = "idle";
+  var textModelInstance = null;
+  var textModelPrepared = null;
+  var textModelScores = new Map();
+  var textModelQueueScheduled = false;
   var headAttemptGeneration = 0;
   var navigationGeneration = 0;
   var activeVideoId = "";
@@ -110,6 +117,10 @@
     resolvedTokens.clear();
     audioDecisions.clear();
     failedTokens.clear();
+    textModelPrepared = null;
+    textModelScores.clear();
+    retryAudio.clear();
+    renderedCaptions = new WeakMap();
     mediaAudio.videoId = "";
     mediaAudio.segments = [];
     decodingSegmentStarts.clear();
@@ -526,7 +537,9 @@
     if (resolution.source === "media") {
       return resolution.evidence === "transcript-anchor" || resolution.hybridCrossFamily ? 3 : 1;
     }
-    return resolution.source === "context" || resolution.source === "deterministic" ? 2 : 0;
+    if (resolution.source === "text-model-provisional") return 0;
+    return resolution.source === "context" || resolution.source === "deterministic" ||
+      resolution.source === "text-model" ? 2 : 0;
   }
 
   function resolutionEnabled(resolution) {
@@ -599,14 +612,172 @@
 
   function hasCompletedAudioDecision(key) {
     var decision = audioDecisions.get(key);
+    if (!decision) return false;
+    // A decoder-skipped acoustic cascade slot must run the decoder if Sound check is turned off.
+    if (!options.acousticHead && decision.decoderSkipped) {
+      return false;
+    }
     // A skipped head can retry once when a worker or Sound check starts again.
-    return decision && (!options.acousticHead || decision.headConsulted ||
-      decision.headAttemptGeneration === headAttemptGeneration);
+    return !options.acousticHead || decision.headConsulted ||
+      decision.headAttemptGeneration === headAttemptGeneration;
   }
 
-  // "Rules first" leaves unambiguous rule fills to the rules; "Whisper first" checks
-  // every slot and lets audio replace the provisional fill.
+  // ── Pure-JS text model (Rules-only & Rules-first skip-gate) ──
+
+  function textModelApi() {
+    return root.UncensoredTextModel || null;
+  }
+
+  function canUseTextModel() {
+    var api = textModelApi();
+    if (!api || !options.rulesEnabled || options.whisperFirst || textModelState === "failed") return false;
+    if (textModelState === "ready") return true;
+    if (api.defaultModel) {
+      textModelInstance = api.defaultModel;
+      textModelState = "ready";
+      return true;
+    }
+    if (!runtime || !runtime.runtime || !runtime.runtime.getURL || typeof root.fetch !== "function") {
+      textModelState = "failed";
+      return false;
+    }
+    return true;
+  }
+
+  function hasReadyWhisperToken() {
+    var ready = false;
+    pendingTokens.forEach(function checkReady(token) {
+      if (!token.textModelPending) ready = true;
+    });
+    return ready;
+  }
+
+  function ensureTextModel() {
+    if (!canUseTextModel() || textModelState !== "idle") return;
+    var api = textModelApi();
+    textModelState = "loading";
+    api.load(runtime.runtime.getURL("src/models/text-model.bin")).then(function loaded(result) {
+      if (result && result.model) {
+        textModelInstance = result.model;
+        textModelState = "ready";
+        debugLog("text model loaded", { models: result.model.models.length });
+        if (captionTokens.length && canUseTextModel()) scheduleTextModelQueue();
+      } else {
+        textModelState = "failed";
+        debugLog("text model unavailable", result && result.error);
+        if (captionTokens.length) rememberTimedTextTokens(captionTokens);
+      }
+    });
+  }
+
+  function preparedTextTrack() {
+    if (textModelPrepared) return textModelPrepared;
+    var api = textModelApi();
+    if (!api || !captionTimeline.length) return null;
+    var prepared = api.prepareTrack(captionTimeline.map(function textOf(event) { return event.text; }));
+    if (prepared.blankOffsets.length !== captionTokens.length) return null;
+    textModelPrepared = prepared;
+    return prepared;
+  }
+
+  function scoreTokenWithTextModel(token) {
+    var api = textModelApi();
+    if (!api || !textModelInstance) return null;
+    var prepared = preparedTextTrack();
+    var scored = prepared ? api.scoreAt(textModelInstance, prepared, token.tokenIndex) : null;
+    if (!scored) {
+      var ctx = api.prepareTrack(token.rawContext || token.context || "");
+      scored = ctx.blankOffsets.length ? api.scoreAt(textModelInstance, ctx, 0) : null;
+    }
+    return scored ? { word: scored.word, p: scored.p, probs: scored.probs } : null;
+  }
+
+  function applyTextModelDecision(token, score) {
+    var api = textModelApi();
+    if (!api || !score || !tokenIsCurrent(token)) return false;
+    var key = token.cacheKey;
+    if (!options.whisperEnabled) {
+      var pick = api.decideRulesOnly(score, token.deterministicWord, token.deterministicAmbiguous);
+      if (pick) {
+        debugLog("text model resolved", JSON.stringify(pick.word), "p=" + score.p.toFixed(2));
+        rememberResolution(token, pick.word, "text-model", pick.evidence);
+      }
+      return Boolean(pick);
+    }
+    var skip = api.decideRulesFirstSkip(score, token.deterministicWord, token.deterministicAmbiguous);
+    if (skip) {
+      debugLog("text model skipped whisper", JSON.stringify(skip.word), "p=" + score.p.toFixed(2));
+      rememberResolution(token, skip.word, "text-model", skip.evidence);
+      var existingPending = pendingTokens.get(key);
+      if (existingPending) existingPending.captionGeneration = -1;
+      pendingTokens.delete(key);
+      compactMediaSegments();
+      return true;
+    }
+    var decision = audioDecisions.get(key);
+    if (decision && hasCompletedAudioDecision(key)) {
+      applyAudioDecision(token, decision);
+      pendingTokens.delete(key);
+      compactMediaSegments();
+      return false;
+    }
+    // Provisional Rules-only fallback while waiting for Whisper (or if Whisper fails,
+    // audio is off, or the viewer already passed the slot); priority 0 lets Whisper replace it.
+    var provisional = api.decideRulesOnly(score, token.deterministicWord, token.deterministicAmbiguous);
+    if (provisional) {
+      rememberResolution(token, provisional.word, "text-model-provisional", provisional.evidence);
+    }
+    var pending = pendingTokens.get(key);
+    if (pending) pending.textModelPending = false;
+    if (pendingTokens.size && hasReadyWhisperToken()) {
+      preloadWhisper();
+      scheduleWhisperQueue();
+    }
+    return false;
+  }
+
+  function nextUnscoredTextToken() {
+    var playhead = playheadSeconds();
+    var bestUpcoming = null;
+    var bestEarlier = null;
+    for (var i = 0; i < captionTokens.length; i += 1) {
+      var token = captionTokens[i];
+      if (!tokenIsCurrent(token) || textModelScores.has(token.cacheKey)) continue;
+      if (token.timeSeconds >= playhead - 1) {
+        if (!bestUpcoming || token.timeSeconds < bestUpcoming.timeSeconds) bestUpcoming = token;
+      } else if (!bestEarlier || token.timeSeconds < bestEarlier.timeSeconds) {
+        bestEarlier = token;
+      }
+    }
+    return bestUpcoming || bestEarlier;
+  }
+
+  function scheduleTextModelQueue() {
+    if (textModelQueueScheduled || !canUseTextModel() || textModelState !== "ready") return;
+    textModelQueueScheduled = true;
+    root.setTimeout(processTextModelQueue, 0);
+  }
+
+  function processTextModelQueue() {
+    textModelQueueScheduled = false;
+    if (!canUseTextModel() || textModelState !== "ready" || !captionTokens.length) return;
+    var token = nextUnscoredTextToken();
+    if (!token) return;
+    var score = scoreTokenWithTextModel(token);
+    score = score || { word: "", p: 0 };
+    textModelScores.set(token.cacheKey, score);
+    applyTextModelDecision(token, score);
+    if (nextUnscoredTextToken()) scheduleTextModelQueue();
+  }
+
+  // "Rules first" leaves high-confidence text fills to the text model (or unambiguous
+  // rules if unavailable); "Whisper first" checks every slot and lets audio replace it.
   function preferDeterministicRule(token) {
+    if (canUseTextModel()) {
+      var score = textModelScores.get(token.cacheKey);
+      if (!score) return false;
+      return Boolean(textModelApi().decideRulesFirstSkip(score, token.deterministicWord, token.deterministicAmbiguous));
+    }
     return options.rulesEnabled && !options.whisperFirst && token.deterministicWord && !token.deterministicAmbiguous;
   }
 
@@ -621,9 +792,12 @@
   }
 
   function resolveGroupFromMedia(group) {
-    var startTime = tokenWindow(group[0]).startTime;
-    var pcm = readMediaWindow(startTime, tokenWindow(group[group.length - 1]).endTime);
+    var retained = retryAudio.get(group[0].cacheKey);
+    var startTime = retained ? retained.startTime : tokenWindow(group[0]).startTime;
+    var pcm = retained ? retained.pcm : readMediaWindow(startTime, tokenWindow(group[group.length - 1]).endTime);
     var acousticHead = options.acousticHead;
+    var useText = acousticHead && canUseTextModel();
+    var textAssisted = false;
 
     if (!pcm) return Promise.reject(new Error("Incomplete decoded media audio"));
     debugLog("whisper window", {
@@ -633,11 +807,15 @@
     return whisperTranscribe(pcm, candidatesForToken(), "", {
       acousticHead: acousticHead,
       slots: group.map(function slot(token) {
+        var textScore = useText && textModelScores.get(token.cacheKey);
+        var textProbs = textScore && textScore.probs ? Array.from(textScore.probs) : undefined;
+        textAssisted = textAssisted || Boolean(textProbs);
         return {
           tokenIndex: token.tokenIndex,
           time: token.timeSeconds - startTime,
           prefix: (token.precedingWords || []).filter(function inWindow(word) { return word.time >= startTime; }),
           nextWord: token.nextWord,
+          textProbs: textProbs,
           hybridRuleWord: options.rulesEnabled && (token.deterministicWord || token.contextWord) || "",
           hybridRuleSource: token.contextWord ? "context" : "deterministic"
         };
@@ -658,7 +836,10 @@
         debugLog("whisper decision", Object.assign({ token: token.tokenIndex, word: decision.word || "",
           evidence: decision.evidence }, decision.head ? { head: decision.head.word + " " + decision.head.p.toFixed(2) } : {},
           decision.decoderWord !== undefined ? { decoder: decision.decoderWord } : {}));
+        var decoderSkipped = decision.decoderWord === undefined && /^acoustic-(head|fusion)$/.test(decision.evidence);
         return { word: decision.word, evidence: decision.evidence, decoderWord: decision.decoderWord,
+          decoderSkipped: decoderSkipped, textAssisted: textAssisted,
+          retryWindow: decoderSkipped || textAssisted ? { pcm: pcm, startTime: startTime } : null,
           headConsulted: Boolean(decision.head),
           headAttemptGeneration: acousticHead ? headAttemptGeneration : undefined };
       });
@@ -669,7 +850,8 @@
     if (!options.whisperEnabled) return;
     var ruleWord = options.rulesEnabled && (token.deterministicWord || token.contextWord);
     var useDecoder = !options.acousticHead && decision.decoderWord !== undefined;
-    var audioWord = decision.evidence === "rule" ? "" : useDecoder ? decision.decoderWord : decision.word;
+    var audioWord = decision.evidence === "rule" || !options.acousticHead && decision.decoderSkipped
+      ? "" : useDecoder ? decision.decoderWord : decision.word;
     if (supersedesDecision) {
       var key = token.cacheKey;
       var previous = resolvedTokens.get(key);
@@ -678,6 +860,12 @@
     if (audioWord) {
       rememberResolution(token, audioWord, "media",
         useDecoder ? "candidate-score" : decision.evidence, Boolean(ruleWord));
+    } else if (canUseTextModel() && textModelScores.has(token.cacheKey)) {
+      var textFallback = textModelApi().decideRulesOnly(
+        textModelScores.get(token.cacheKey), token.deterministicWord, token.deterministicAmbiguous
+      );
+      if (textFallback) rememberResolution(token, textFallback.word, "text-model", textFallback.evidence);
+      else if (supersedesDecision) notifyTimedTextResolution(token, "", "media", "none");
     } else if (ruleWord) {
       rememberResolution(token, ruleWord, token.contextWord ? "context" : "deterministic", "rule");
     } else if (supersedesDecision) {
@@ -721,12 +909,18 @@
   function nextResolvableMediaGroup() {
     var ordered = pendingTokenValues().filter(function resolvable(token) {
       var window = tokenWindow(token);
-      return shouldResolveWithWhisper(token) && !token.resolving && !tokenPassed(token) &&
-        mediaSegmentsForRange(window.startTime, window.endTime).length;
+      return shouldResolveWithWhisper(token) && !token.resolving && !token.textModelPending && !tokenPassed(token) &&
+        (retryAudio.has(token.cacheKey) || mediaSegmentsForRange(window.startTime, window.endTime).length);
     }).sort(function upcomingFirst(left, right) {
       return left.timeSeconds - right.timeSeconds;
     });
-    var startTime = ordered.length ? tokenWindow(ordered[0]).startTime : 0;
+    if (!ordered.length) return null;
+    var retained = retryAudio.get(ordered[0].cacheKey);
+    if (retained) return ordered.filter(function sameWindow(token) {
+      var retry = retryAudio.get(token.cacheKey);
+      return retry && retry.pcm === retained.pcm;
+    });
+    var startTime = tokenWindow(ordered[0]).startTime;
     var group = [];
 
     ordered.some(function addToWindow(token) {
@@ -777,7 +971,8 @@
     var group;
 
     whisperQueueScheduled = false;
-    if (!options.whisperEnabled || !mediaAudio.segments.length || !pendingTokens.size || whisperBusy) {
+    if (!options.whisperEnabled || !options.audioEnabled ||
+        !(mediaAudio.segments.length || retryAudio.size) || !pendingTokens.size || whisperBusy) {
       return;
     }
 
@@ -796,6 +991,11 @@
         var decision = decisions[index];
         var key = token.cacheKey;
         var supersedesDecision = audioDecisions.has(key);
+        retryAudio.delete(key);
+        if (decision.retryWindow) {
+          retryAudio.set(key, Object.assign({ time: token.timeSeconds }, decision.retryWindow));
+          delete decision.retryWindow;
+        }
         audioDecisions.set(key, decision);
         applyAudioDecision(token, decision, supersedesDecision);
         if (decision.word && decision.evidence !== "rule") {
@@ -803,6 +1003,15 @@
           debugLog("whisper resolved", JSON.stringify(decision.word),
             "lead " + (token.timeSeconds - playheadSeconds()).toFixed(1) + "s");
         }
+      });
+      // Each window shares a 30-second mono buffer. Bound memory to the 12 nearest windows.
+      var playhead = playheadSeconds();
+      var windows = new Set();
+      Array.from(retryAudio).sort(function nearest(left, right) {
+        return Math.abs(left[1].time - playhead) - Math.abs(right[1].time - playhead);
+      }).forEach(function capRetryAudio(entry) {
+        if (windows.size < 12 || windows.has(entry[1].pcm)) windows.add(entry[1].pcm);
+        else retryAudio.delete(entry[0]);
       });
       if (attemptGeneration !== headAttemptGeneration) rememberTimedTextTokens(captionTokens);
     }).catch(function logMediaResolutionError(error) {
@@ -821,6 +1030,9 @@
   }
 
   function rememberTimedTextTokens(tokens) {
+    var useText = canUseTextModel();
+    var needsTextScoring = false;
+
     if (!tokens || !tokens.length) {
       compactMediaSegments();
       return;
@@ -830,15 +1042,22 @@
       var key = token.cacheKey;
       var decision = audioDecisions.get(key);
       var pending = pendingTokens.get(key);
+      var textScore = useText ? textModelScores.get(key) : null;
 
       token.navigationGeneration = navigationGeneration;
       token.captionGeneration = captionGeneration;
       token.contextWord = options.rulesEnabled ? contextWordForToken(token) : "";
 
-      if (decision && options.whisperEnabled && !preferDeterministicRule(token)) {
+      if (useText) {
+        if (textScore) {
+          applyTextModelDecision(token, textScore);
+        } else {
+          needsTextScoring = true;
+        }
+      } else if (decision && options.whisperEnabled && !preferDeterministicRule(token)) {
         applyAudioDecision(token, decision);
       } else if (options.rulesEnabled && token.deterministicWord && (!options.whisperEnabled || !token.deterministicAmbiguous)) {
-        rememberResolution(token, token.deterministicWord, "deterministic");
+        rememberResolution(token, token.deterministicWord, "deterministic", textModelState === "failed" ? "rule" : undefined);
       } else if (token.contextWord) {
         rememberResolution(token, token.contextWord, "context", "rule");
       }
@@ -847,17 +1066,24 @@
         if (pending) pending.captionGeneration = -1;
         pendingTokens.delete(key);
       } else if (pending) {
-        Object.assign(pending, token);
+        Object.assign(pending, token, { textModelPending: Boolean(useText && !textScore) });
       } else {
-        pendingTokens.set(key, Object.assign({}, token, { resolving: false }));
+        pendingTokens.set(key, Object.assign({}, token, {
+          resolving: false,
+          textModelPending: Boolean(useText && !textScore)
+        }));
       }
     });
 
-    if (options.whisperEnabled && pendingTokens.size) {
-      preloadWhisper();
-      if (mediaAudio.segments.length) scheduleWhisperQueue();
+    if (useText && needsTextScoring) {
+      ensureTextModel();
+      if (textModelState === "ready") scheduleTextModelQueue();
     }
-    if (pendingTokens.size) watchCaptionMutations();
+    if (options.whisperEnabled && pendingTokens.size && hasReadyWhisperToken()) {
+      preloadWhisper();
+      scheduleWhisperQueue();
+    }
+    if (pendingTokens.size || useText && needsTextScoring) watchCaptionMutations();
   }
 
   // A same-track refresh can move or rewrite slots; pending and in-flight work for slots that
@@ -870,7 +1096,7 @@
       token.captionGeneration = -1;
       pendingTokens.delete(key);
     });
-    [resolvedTokens, audioDecisions, failedTokens].forEach(function pruneCache(cache) {
+    [resolvedTokens, audioDecisions, failedTokens, textModelScores, retryAudio].forEach(function pruneCache(cache) {
       for (var key of cache.keys()) {
         if (!keys.has(key)) cache.delete(key);
       }
@@ -889,6 +1115,14 @@
       return Object.assign({}, token, { cacheKey: tokenCacheKey(token) });
     });
 
+    var timeline = data.timeline || [];
+    var contextChanged = textModelApi() && (timeline.length !== captionTimeline.length || timeline.some(function changed(event, index) {
+      return event.text !== captionTimeline[index].text;
+    }));
+    if (trackChanged || contextChanged) {
+      textModelPrepared = null;
+      textModelScores.clear();
+    }
     if (trackChanged) {
       captionTrackId = trackId;
       captionGeneration += 1;
@@ -896,18 +1130,30 @@
       resolvedTokens.clear();
       audioDecisions.clear();
       failedTokens.clear();
+      retryAudio.clear();
+      renderedCaptions = new WeakMap();
       lastPatchedCaptionText = "";
     } else {
       retireChangedTokens(captionTokens);
+      if (contextChanged && canUseTextModel()) {
+        audioDecisions.forEach(function discardContextScore(decision, key) {
+          if (decision.textAssisted) audioDecisions.delete(key);
+        });
+        pendingTokens.forEach(function retireAudioRequest(token, key) {
+          if (!token.resolving) return;
+          token.captionGeneration = -1;
+          pendingTokens.delete(key);
+        });
+      }
     }
-    if (data.captionRevision !== captionRevision) {
+    if (contextChanged || data.captionRevision !== captionRevision) {
       captionRevision = data.captionRevision;
       resolvedTokens.clear(); // Republish still-valid resolutions to the page for this body.
       lastPatchedCaptionText = "";
     }
-    captionTimeline = data.timeline || [];
+    captionTimeline = timeline;
     rememberTimedTextTokens(captionTokens);
-    if (pendingTokens.size || resolvedTokens.size) {
+    if (pendingTokens.size || resolvedTokens.size || canUseTextModel() && captionTokens.length) {
       watchVideoSeeks();
       scheduleVisibleCaptionResolution();
     } else {
@@ -928,12 +1174,14 @@
     });
   }
 
-  function captionSnapshot(segments) {
+  function captionSnapshot(segments, useOriginal) {
     var fullText = "";
     var entries = [];
 
     segments.forEach(function addSegment(segment, index) {
-      var text = segment.textContent || "";
+      var visible = segment.textContent || "";
+      var previous = useOriginal && renderedCaptions.get(segment);
+      var text = previous && previous.visible === visible ? previous.original : visible;
 
       if (index) {
         fullText += " ";
@@ -942,6 +1190,7 @@
       entries.push({
         segment: segment,
         start: fullText.length,
+        visible: visible,
         text: text
       });
       fullText += text;
@@ -953,11 +1202,8 @@
     };
   }
 
-  function replaceTokenInSegment(entry, tokenStart, tokenText, word) {
-    var localStart = tokenStart - entry.start;
-    var text = entry.segment.textContent || "";
-
-    entry.segment.textContent = text.slice(0, localStart) + word + text.slice(localStart + tokenText.length);
+  function captionWords(text) {
+    return normalizeContext(text.replace(CENSORED_TOKEN_GLOBAL_REGEX, " [__] ")).split(/\s+/).filter(Boolean);
   }
 
   function nearbyTimelineWords(playhead) {
@@ -983,9 +1229,10 @@
         event.startTime <= playhead + TIMELINE_TIME_RADIUS_SECONDS;
     }).reduce(function flattenEvents(words, event) {
       var eventTokenIndex = 0;
-      normalizeContext(event.text).split(/\s+/).filter(Boolean).forEach(function appendWord(word) {
+      captionWords(event.text).forEach(function appendWord(word) {
         words.push({
           word: word,
+          active: event.startTime <= playhead && playhead < event.endTime,
           tokenIndex: word === rules.CENSORED_TOKEN ? event.firstTokenIndex + eventTokenIndex++ : -1
         });
       });
@@ -995,19 +1242,22 @@
 
   function visibleTokenMapping(text) {
     var video = findVideo();
-    var visibleWords = normalizeContext(text).split(/\s+/).filter(Boolean);
+    var visibleWords = captionWords(text);
     var timelineWords = nearbyTimelineWords(video && Number.isFinite(video.currentTime) ? video.currentTime : 0);
     var matches = new Map();
+    var activeMatches = new Map();
     var start;
 
     if (!visibleWords.length || !visibleWords.includes(rules.CENSORED_TOKEN)) return null;
     for (start = 0; start + visibleWords.length <= timelineWords.length; start += 1) {
       var mapping = [];
       var anchors = 0;
+      var active = true;
       var visibleSlot = 0;
       var valid = visibleWords.every(function wordMatches(visibleWord, offset) {
         var timelineWord = timelineWords[start + offset];
         var resolution;
+        active = active && timelineWord.active;
 
         if (timelineWord.word !== rules.CENSORED_TOKEN) {
           if (timelineWord.word === visibleWord) anchors += 1;
@@ -1021,37 +1271,49 @@
         return Boolean(resolution && normalizeContext(resolution.word) === visibleWord);
       });
 
-      if (valid && anchors && mapping.length) {
-        matches.set(mapping.join(","), mapping);
+      if (valid && mapping.length) {
+        var key = mapping.join(",");
+        if (anchors) matches.set(key, mapping);
+        if (active) activeMatches.set(key, mapping);
       }
     }
-    return matches.size === 1 ? matches.values().next().value : null;
+    var candidates = activeMatches.size ? activeMatches : matches;
+    return candidates.size === 1 ? candidates.values().next().value : null;
   }
 
   function applyResolvedVisibleTimeline() {
     var segments = captionSegments();
-    var snapshot = captionSnapshot(segments);
+    if (!options.rulesEnabled && !options.whisperEnabled) return false;
+    var snapshot = captionSnapshot(segments, true);
     var mapping = visibleTokenMapping(snapshot.text);
-    var replacements = [];
+    var replacements = new Map();
+    var changed = false;
     var match;
     var ordinal = 0;
 
-    if (!mapping) return false;
     CENSORED_TOKEN_GLOBAL_REGEX.lastIndex = 0;
-    while ((match = CENSORED_TOKEN_GLOBAL_REGEX.exec(snapshot.text)) !== null) {
+    while (mapping && (match = CENSORED_TOKEN_GLOBAL_REGEX.exec(snapshot.text)) !== null) {
       var resolution = resolutionForTokenIndex(mapping[ordinal++]);
       var entry = snapshot.entries.find(function findEntry(candidate) {
         return match.index >= candidate.start && match.index < candidate.start + candidate.text.length;
       });
       if (entry && resolution && resolutionEnabled(resolution)) {
-        replacements.push({ entry: entry, index: match.index, text: match[0], word: resolution.word });
+        if (!replacements.has(entry)) replacements.set(entry, []);
+        replacements.get(entry).push({ index: match.index - entry.start, length: match[0].length, word: resolution.word });
       }
     }
-    replacements.reverse().forEach(function replaceVisibleSlot(replacement) {
-      replaceTokenInSegment(replacement.entry, replacement.index, replacement.text, replacement.word);
+    snapshot.entries.forEach(function render(entry) {
+      var text = (replacements.get(entry) || []).reverse().reduce(function replaceSlot(value, slot) {
+        return value.slice(0, slot.index) + slot.word + value.slice(slot.index + slot.length);
+      }, entry.text);
+      if (text === entry.text) renderedCaptions.delete(entry.segment);
+      else renderedCaptions.set(entry.segment, { original: entry.text, visible: text });
+      if (text === entry.visible) return;
+      entry.segment.textContent = text;
+      changed = true;
     });
-    if (replacements.length) lastPatchedCaptionText = captionSnapshot(segments).text;
-    return replacements.length > 0;
+    if (changed) lastPatchedCaptionText = captionSnapshot(segments).text;
+    return changed;
   }
 
   function scheduleVisibleCaptionResolution() {
@@ -1154,6 +1416,7 @@
   function captionSeekStarted() {
     seekGeneration += 1;
     lastPatchedCaptionText = "";
+    renderedCaptions = new WeakMap();
     scheduleVisibleCaptionResolution();
     scheduleWhisperQueue();
   }
@@ -1170,6 +1433,7 @@
       var previousWhisperEnabled = options.whisperEnabled;
       var previousWhisperFirst = options.whisperFirst;
       var previousAcousticHead = options.acousticHead;
+      var previousTextAudio = previousRulesEnabled && previousWhisperEnabled && !previousWhisperFirst;
 
       nextOptions = nextOptions || {};
       if (!syncVideo(nextOptions.videoId)) return;
@@ -1188,17 +1452,23 @@
         pendingTokens.clear();
         failedTokens.clear();
         resolvedTokens.clear();
+        if (previousTextAudio !== (options.rulesEnabled && options.whisperEnabled && !options.whisperFirst) && textModelApi()) {
+          audioDecisions.forEach(function discardModeScore(decision, key) {
+            if (decision.textAssisted || decision.headConsulted) audioDecisions.delete(key);
+          });
+        }
+        scheduleVisibleCaptionResolution();
       }
       if (data) rememberTimedTextData(data, trackId, nextOptions.videoId);
       else if (changed && tokenMetadataKnown) rememberTimedTextTokens(captionTokens);
       if (!options.whisperEnabled || !options.audioEnabled || tokenMetadataKnown && !pendingTokens.size) {
         mediaAudio.segments = [];
         closeAudioContext();
-      } else if (pendingTokens.size) {
+      } else if (pendingTokens.size && hasReadyWhisperToken()) {
         preloadWhisper();
         scheduleWhisperQueue();
       }
-      if (resolvedTokens.size || options.whisperEnabled && pendingTokens.size) {
+      if (resolvedTokens.size || options.whisperEnabled && pendingTokens.size || canUseTextModel() && captionTokens.length) {
         watchCaptionMutations();
       } else {
         stopCaptionWatching();

@@ -8,6 +8,7 @@
     whisperEnabled: true,
     whisperFirst: false,
     acousticHead: true,
+    textModel: false,
     audioEnabled: null
   };
   var audioReplacements = new Map();
@@ -66,12 +67,37 @@
   globalThis.addEventListener("uncensored-settings", function updateSettings(event) {
     var detail = safeJson(event && event.detail);
     if (detail) {
+      var previousRulesEnabled = settings.rulesEnabled;
+      var previousWhisperEnabled = settings.whisperEnabled;
+      var previousWhisperFirst = settings.whisperFirst;
+      var previousAcousticHead = settings.acousticHead;
+      var previousTextModel = settings.textModel;
+      var previousTextAudio = previousTextModel && previousRulesEnabled && previousWhisperEnabled && !previousWhisperFirst;
+
       syncVideo(detail.videoId || currentVideoId());
       settings.rulesEnabled = detail.rulesEnabled !== false;
       settings.whisperEnabled = detail.whisperEnabled !== false;
       settings.whisperFirst = detail.whisperFirst === true;
       settings.acousticHead = detail.acousticHead !== false;
+      settings.textModel = detail.textModel === true;
       settings.audioEnabled = detail.audioEnabled;
+      var modeChanged = previousRulesEnabled !== settings.rulesEnabled ||
+        previousWhisperEnabled !== settings.whisperEnabled ||
+        previousWhisperFirst !== settings.whisperFirst ||
+        previousAcousticHead !== settings.acousticHead ||
+        previousTextModel !== settings.textModel;
+      if (modeChanged) {
+        var deferToTextModel = settings.textModel && settings.rulesEnabled && !settings.whisperFirst;
+        var currentTextAudio = deferToTextModel && settings.whisperEnabled;
+        audioReplacements.forEach(function pruneModeOverrides(replacement, key) {
+          if (replacement.source === "text-model" || replacement.source === "text-model-provisional" ||
+              deferToTextModel && (replacement.source === "deterministic" || replacement.source === "context") ||
+              previousTextAudio !== currentTextAudio && replacement.source === "media" &&
+              /^acoustic-(head|fusion)$/.test(replacement.evidence)) {
+            audioReplacements.delete(key);
+          }
+        });
+      }
       if (settings.audioEnabled !== null) {
         audioDecisionWaiters.splice(0).forEach(function resolveAudioDecision(resolve) {
           resolve(shouldCaptureAudio());
@@ -402,14 +428,16 @@
 
         notifyTimedText(this.responseText, url, videoId);
         var api = globalThis.UncensoredTimedText;
+        var deferToTextModel = settings.textModel && settings.rulesEnabled && !settings.whisperFirst;
+        var useDeterministic = settings.rulesEnabled && !deferToTextModel;
         var patchedBody = !api
           ? this.responseText
           : api.patchTimedTextBodyWithOverrides(
             this.responseText,
             replacementsForCurrentVideo(),
-            settings.rulesEnabled,
+            useDeterministic,
             !settings.whisperEnabled,
-            settings.rulesEnabled && settings.whisperEnabled && !settings.whisperFirst
+            useDeterministic && settings.whisperEnabled && !settings.whisperFirst
           );
         if (patchedBody === this.responseText) return;
 

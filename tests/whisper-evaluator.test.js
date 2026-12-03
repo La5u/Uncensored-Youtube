@@ -123,6 +123,9 @@ assert.throws(() => evaluator.validateTranscriptCache(
 assert.doesNotThrow(() => evaluator.validateTranscriptCache(
   { ...completeTranscriptCache, mode: "rules+whisper" }, args, generationFingerprint
 ));
+assert.throws(() => evaluator.validateTranscriptCache(
+  completeTranscriptCache, { ...args, mode: "rules-first" }, generationFingerprint
+), /rules-first/u);
 assert.strictEqual(args.allowUnscored, false);
 assert.strictEqual(args.skipMissing, false);
 assert.strictEqual(args.discoverPaired, false);
@@ -148,6 +151,22 @@ assert.throws(() => evaluator.parseArgs([
   "--creatorManifest", "split.json", "--creatorSplit", "test", "--pairClass", "manual-auto",
   "--skipMissing", "true"
 ]), /skipMissing/u);
+assert.throws(() => evaluator.parseArgs([
+  "--creatorManifest", "split.json", "--creatorSplit", "test", "--pairClass", "manual-auto",
+  "--names", "one"
+]), /--names/u);
+assert.throws(() => evaluator.parseArgs([
+  "--creatorManifest", "split.json", "--creatorSplit", "test", "--pairClass", "manual-auto",
+  "--limit", "5"
+]), /--limit/u);
+assert.throws(() => evaluator.parseArgs([
+  "--creatorManifest", "split.json", "--creatorSplit", "test", "--pairClass", "manual-auto",
+  "--mode", "rules-only", "--rulesScoring", "any-candidate"
+]), /--rulesScoring strict/u);
+assert.throws(() => evaluator.parseArgs([
+  "--creatorManifest", "split.json", "--creatorSplit", "test", "--pairClass", "manual-auto",
+  "--allowUnscored", "true"
+]), /--allowUnscored/u);
 assert.throws(() => evaluator.parseArgs(["--creatorSplit", "test"]), /requires --creatorManifest/u);
 assert.strictEqual(evaluator.parseArgs(["--unpairedMinBlanks", "10"]).unpairedMinBlanks, 10);
 assert.strictEqual(evaluator.parseArgs(["--mode", "rules-only"]).mode, "rules-only");
@@ -323,11 +342,37 @@ assert.strictEqual(contentFingerprint("hello world"), contentFingerprint("hello 
 assert.notStrictEqual(contentFingerprint("hello world"), contentFingerprint("hello worle"));
 assert.ok(evaluator.decisionFingerprint());
 assert.strictEqual(evaluator.decisionFingerprint(), evaluator.decisionFingerprint());
+{
+  const beforeDecision = evaluator.decisionFingerprint();
+  const realRead = fs.readFileSync;
+  for (const target of ["../tools/evaluation-alignment.js", "../src/timedtext.js"]) {
+    try {
+      fs.readFileSync = function changedDecisionInput(file, ...options) {
+        const value = realRead.call(fs, file, ...options);
+        return String(file) === path.resolve(__dirname, target)
+          ? `${value}\n// changed` : value;
+      };
+      assert.notStrictEqual(evaluator.decisionFingerprint(), beforeDecision,
+        `${target} edits must invalidate decisionFingerprint`);
+    } finally { fs.readFileSync = realRead; }
+  }
+}
 const temporaryFixtureDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "uncensored-fixture-"));
 const cacheFixture = { name: "fixture", censored: "fixture_auto.json3", uncensored: "fixture_manual.json3" };
 fs.writeFileSync(path.join(temporaryFixtureDirectory, cacheFixture.censored), "censored-v1");
 fs.writeFileSync(path.join(temporaryFixtureDirectory, cacheFixture.uncensored), "manual-v1");
 const cachedFixtureFingerprint = evaluator.fixtureFingerprint(temporaryFixtureDirectory, cacheFixture);
+const labeledFixtureA = { ...cacheFixture, expectedByToken: { 0: ["fuck"], 2: ["shit"] } };
+const labeledFixtureB = { ...cacheFixture, expectedByToken: { 2: ["shit"], 0: ["fuck"] } };
+const labeledFixtureC = { ...cacheFixture, expectedByToken: { 0: ["bitch"], 2: ["shit"] } };
+assert.notStrictEqual(evaluator.fixtureFingerprint(temporaryFixtureDirectory, labeledFixtureA), cachedFixtureFingerprint,
+  "expectedByToken must participate in fixtureFingerprint");
+assert.strictEqual(evaluator.fixtureFingerprint(temporaryFixtureDirectory, labeledFixtureA),
+  evaluator.fixtureFingerprint(temporaryFixtureDirectory, labeledFixtureB),
+  "fixtureFingerprint must be invariant to expectedByToken key order");
+assert.notStrictEqual(evaluator.fixtureFingerprint(temporaryFixtureDirectory, labeledFixtureA),
+  evaluator.fixtureFingerprint(temporaryFixtureDirectory, labeledFixtureC),
+  "changing expectedByToken gold labels must invalidate fixtureFingerprint");
 fs.writeFileSync(path.join(temporaryFixtureDirectory, "fixture.webm"), "audio-v1");
 const cachedAudioFingerprint = evaluator.audioFingerprint(temporaryFixtureDirectory, cacheFixture);
 const transcriptCache = { fixtures: [{ ...cacheFixture, contentFingerprint: cachedFixtureFingerprint,
@@ -422,14 +467,40 @@ assert.deepStrictEqual(summary.ruleMetrics, [{
   matchedCount: 2,
   attemptedCount: 2,
   correctCount: 1,
+  deterministicAttemptedCount: 2,
+  deterministicCorrectCount: 1,
   candidateCorrectCount: 1,
   pairClasses: {
-    unknown: { matchedCount: 2, attemptedCount: 2, correctCount: 1, precision: 0.5 }
+    unknown: {
+      matchedCount: 2,
+      attemptedCount: 2,
+      correctCount: 1,
+      deterministicAttemptedCount: 2,
+      deterministicCorrectCount: 1,
+      candidateCorrectCount: 1,
+      precision: 0.5,
+      deterministicPrecision: 0.5,
+      candidatePrecision: 0.5,
+      creatorCount: 1,
+      deterministicCreatorCount: 1,
+      qualityGate: {
+        passed: false,
+        deterministicPassed: false,
+        score: 0.5,
+        minimumSupport: 4,
+        minimumPrecision: 0.9,
+        deterministicMinimumPrecision: 0.9,
+        minimumCreators: 2,
+        generalized: false
+      }
+    }
   },
   precision: 0.5,
+  deterministicPrecision: 0.5,
   candidateCount: 1,
   candidatePrecision: 0.5,
   creatorCount: 1,
+  deterministicCreatorCount: 1,
   qualityGate: {
     passed: false,
     deterministicPassed: false,
@@ -441,6 +512,58 @@ assert.deepStrictEqual(summary.ruleMetrics, [{
     generalized: false
   }
 }]);
+
+// deterministicPassed must not credit any-candidate, text-model, or Whisper overrides, and must keep pair classes separate.
+{
+  const makeRows = (extra) => [
+    { creator: "Creator A", pairClass: "manual-auto", results: [
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true,
+        ruleId: "exact:gate", ruleTemplate: "literal [__] rule", ruleTier: "exact", ...extra },
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true,
+        ruleId: "exact:gate", ruleTemplate: "literal [__] rule", ruleTier: "exact", ...extra }
+    ] },
+    { creator: "Creator B", pairClass: "manual-auto", results: [
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true,
+        ruleId: "exact:gate", ruleTemplate: "literal [__] rule", ruleTier: "exact", ...extra },
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true,
+        ruleId: "exact:gate", ruleTemplate: "literal [__] rule", ruleTier: "exact", ...extra }
+    ] }
+  ];
+  assert.strictEqual(evaluator.summarize(makeRows({ source: "deterministic" })).ruleMetrics[0].qualityGate.deterministicPassed, true);
+  assert.strictEqual(evaluator.summarize(makeRows({ candidateScoring: true, source: "any-candidate" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
+  assert.strictEqual(evaluator.summarize(makeRows({ source: "text-model" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
+  assert.strictEqual(evaluator.summarize(makeRows({ source: "text-model-rule" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
+  assert.strictEqual(evaluator.summarize(makeRows({ source: "candidate-score" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
+  assert.strictEqual(evaluator.summarize(makeRows({ source: "acoustic-fusion" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
+
+  // Rule gating must score the rule's own first choice rather than text-model corrections.
+  const correctedByTextModel = evaluator.summarize(makeRows({
+    word: "fuck", deterministicWord: "shit", candidates: ["shit"], source: "text-model"
+  })).ruleMetrics[0];
+  assert.strictEqual(correctedByTextModel.correctCount, 0);
+  assert.strictEqual(correctedByTextModel.precision, 0);
+  assert.strictEqual(correctedByTextModel.qualityGate.passed, false);
+  assert.strictEqual(correctedByTextModel.qualityGate.deterministicPassed, false);
+
+  const mixed = evaluator.summarize([
+    { creator: "Creator A", pairClass: "manual-auto", results: [
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true, source: "deterministic",
+        ruleId: "exact:mixed", ruleTemplate: "literal [__] rule", ruleTier: "exact" },
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true, source: "deterministic",
+        ruleId: "exact:mixed", ruleTemplate: "literal [__] rule", ruleTier: "exact" }
+    ] },
+    { creator: "Creator B", pairClass: "synthetic", results: [
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true, source: "deterministic",
+        ruleId: "exact:mixed", ruleTemplate: "literal [__] rule", ruleTier: "exact" },
+      { expected: ["fuck"], word: "fuck", candidates: ["fuck"], attempted: true, correct: true, source: "deterministic",
+        ruleId: "exact:mixed", ruleTemplate: "literal [__] rule", ruleTier: "exact" }
+    ] }
+  ]).ruleMetrics[0];
+  assert.strictEqual(mixed.qualityGate.deterministicPassed, false);
+  assert.strictEqual(mixed.qualityGate.mixedPairClasses, true);
+  assert.strictEqual(mixed.pairClasses["manual-auto"].qualityGate.deterministicPassed, false);
+  assert.strictEqual(mixed.pairClasses.synthetic.qualityGate.deterministicPassed, false);
+}
 assert.deepStrictEqual(summary.topConfusions, [
   { pair: "bitch <- (none)", count: 1 },
   { pair: "shit <- fuck", count: 1 }
@@ -536,6 +659,23 @@ test("10. Rules-only evaluation ignores the transcript cache", async () => {
       "--output", path.join(dir, "out.json")]);
     assert.strictEqual(report.fixtures[0].results[0].word, "fuck");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("11. Rules-first passes pred.probs to acoustic scoring so 90% head + 90% text clears 95% cascade", () => {
+  const acousticHead = require("../src/acoustic-head");
+  const classes = require("../src/rules").ALLOWED_WORDS;
+  const fuckIndex = classes.indexOf("fuck");
+  const headProbs = new Float32Array(classes.length).fill(0.1 / (classes.length - 1));
+  headProbs[fuckIndex] = 0.90;
+  const textProbs = new Float32Array(classes.length).fill(0.1 / (classes.length - 1));
+  textProbs[fuckIndex] = 0.90;
+  const headOnly = acousticHead.cascade({ words: classes }, headProbs, null, classes);
+  assert.strictEqual(headOnly.word, "", "90% head alone must not clear 95% cascade");
+  const combined = acousticHead.cascade({ words: classes }, headProbs, textProbs, classes);
+  assert.strictEqual(combined.word, "fuck");
+  assert.ok(combined.p >= 0.95, `expected combined prob >= 0.95, got ${combined.p}`);
+  assert.ok(evaluatorSource.includes("probs: pred.probs") && evaluatorSource.includes("textProbs:"),
+    "evaluator must preserve pred.probs and pass textProbs to scoreSlots");
 });
 
 checkTranscriptReplay().then(() => console.log("whisper-evaluator.test.js passed")).catch(error => {

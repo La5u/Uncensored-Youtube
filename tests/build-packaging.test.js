@@ -19,6 +19,7 @@ try {
   }
   put('LICENSE');
   put('README.md');
+  put('THIRD_PARTY_LICENSES/transformers-APACHE-2.0.txt', 'apache-2.0-license');
   const runtime = ['timedtext.js', 'rule-data/exact.js', 'offscreen.html', 'popup.css',
     'icons/icon-16.png', 'vendor/runtime.mjs', 'vendor/runtime.wasm',
     'models/whisper/config.json', 'models/whisper/onnx/encoder_model_quantized.onnx',
@@ -38,6 +39,10 @@ try {
     for (const file of [...excluded, 'stale.js']) assert.equal(fs.existsSync(path.join(output, 'src', file)), false, file);
     assert.equal(JSON.parse(fs.readFileSync(path.join(output, 'manifest.json'))).version, '1.2.3');
     assert.equal(fs.existsSync(path.join(output, 'manifest.json.tmp')), false);
+    assert.equal(
+      fs.readFileSync(path.join(output, 'THIRD_PARTY_LICENSES', 'transformers-APACHE-2.0.txt'), 'utf8'),
+      'apache-2.0-license'
+    );
   }
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
