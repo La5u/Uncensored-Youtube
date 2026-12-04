@@ -67,12 +67,12 @@ async function popupShows(stored, toggleHead = false) {
     cpu: elements.modeCpu.textContent, soundCheck: !elements.acousticHead.disabled, enabled: !elements.modeControls.disabled };
 }
 (async () => {
-  assert.deepStrictEqual(await popupShows({}), { precision: "Not measured", coverage: "Not measured", mode: "auto", current: "Next video: Rules first (measuring)", cpu: "Moderate", soundCheck: true, enabled: true });
+  assert.deepStrictEqual(await popupShows({}), { precision: "Up to 95%", coverage: "Up to 94%", mode: "auto", current: "Next video: Rules first (measuring)", cpu: "Moderate", soundCheck: true, enabled: true });
   assert.deepStrictEqual(await popupShows({ autoMode: "whisper-first", whisperSpeed: [1, 1, 1, 1, 1] }),
-    { precision: "Not measured", coverage: "Not measured", mode: "auto", current: "Next video: Whisper first", cpu: "High", soundCheck: true, enabled: true });
+    { precision: "Up to 97%", coverage: "Up to 95%", mode: "auto", current: "Next video: Whisper first", cpu: "High", soundCheck: true, enabled: true });
   assert.strictEqual((await popupShows({ rulesEnabled: true, whisperEnabled: true })).mode, "auto");
   assert.strictEqual((await popupShows({ whisperEnabled: false })).mode, "rules");
-  assert.deepStrictEqual(await popupShows({ mode: "rules" }), { precision: "Not measured", coverage: "Not measured", mode: "rules", current: null, cpu: "Minimal", soundCheck: false, enabled: true });
+  assert.deepStrictEqual(await popupShows({ mode: "rules" }), { precision: "Up to 89%", coverage: "Up to 46%", mode: "rules", current: null, cpu: "Minimal", soundCheck: false, enabled: true });
   assert.strictEqual((await popupShows({ mode: "whisper", acousticHead: false })).coverage, "Up to 90%");
   assert.strictEqual((await popupShows({ mode: "whisper" }, true)).coverage, "Up to 90%");
   // Stored "off" and legacy both-off become the switch off with the slider at Automatic.
