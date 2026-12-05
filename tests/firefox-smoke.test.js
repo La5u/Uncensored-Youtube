@@ -60,6 +60,8 @@ test('off and rules have separate gates and need no worker', () => {
   assert.equal(validate(events, { ...config, mode: 'off' }).passed, true);
   events[0].mode = 'rules'; events.push({ type: 'log', text: 'captions analyzed' });
   events.filter(e => e.type === 'sample').forEach(e => { e.text = 'shit'; });
+  assert.throws(() => validate(events, { ...config, mode: 'rules' }), /Text model not loaded/);
+  events.push({ type: 'log', videoId: config.videoId, text: '[uncensored] text model loaded {"models":2}' });
   assert.equal(validate(events, { ...config, mode: 'rules' }).passed, true);
 });
 test('flags, aliases and single URL contract', () => {
