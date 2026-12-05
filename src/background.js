@@ -191,6 +191,17 @@
         });
         return true;
       }
+      if (message.type === "loadTextModel") {
+        fetch(runtime.runtime.getURL("src/models/text-model.bin")).then(function read(response) {
+          if (!response.ok) throw new Error("HTTP " + response.status);
+          return response.arrayBuffer();
+        }).then(function loaded(buffer) {
+          sendResponse({ ok: true, buffer: buffer });
+        }, function failed(error) {
+          sendResponse({ error: error && (error.message || String(error)) });
+        });
+        return true;
+      }
       var whisperTabId = senderTabId(sender);
       if (typeof whisperTabId === "number") activeTabs.add(whisperTabId);
 

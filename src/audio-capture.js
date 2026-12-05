@@ -637,7 +637,7 @@
       textModelState = "ready";
       return true;
     }
-    if (!runtime || !runtime.runtime || !runtime.runtime.getURL || typeof root.fetch !== "function") {
+    if (!runtime || !runtime.runtime || !runtime.runtime.getURL) {
       textModelState = "failed";
       return false;
     }
@@ -655,8 +655,24 @@
   function ensureTextModel() {
     if (!canUseTextModel() || textModelState !== "idle") return;
     var api = textModelApi();
+    var url = runtime.runtime.getURL("src/models/text-model.bin");
     textModelState = "loading";
-    api.load(runtime.runtime.getURL("src/models/text-model.bin")).then(function loaded(result) {
+    bgMessage("loadTextModel").then(function fromBackground(response) {
+      if (response && response.buffer && response.buffer.byteLength) {
+        try {
+          return { model: api.parse(response.buffer), error: "" };
+        } catch (error) {
+          return { model: null, error: error && (error.message || String(error)) || "parse failed" };
+        }
+      }
+      return typeof root.fetch === "function"
+        ? api.load(url)
+        : { model: null, error: "fetch unavailable" };
+    }, function bgFailed() {
+      return typeof root.fetch === "function"
+        ? api.load(url)
+        : { model: null, error: "loadTextModel failed" };
+    }).then(function loaded(result) {
       if (result && result.model) {
         textModelInstance = result.model;
         textModelState = "ready";

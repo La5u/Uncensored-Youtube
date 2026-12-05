@@ -174,6 +174,48 @@ test("audio-capture uses text-model in Rules-only and Rules-first, and falls bac
   assert.equal(provSeg.textContent, "piece of shit right now");
   assert.deepEqual(Array.from(provCtx.UncensoredAudioInference.pendingTokenValues(), (t) => t.tokenIndex), [0]);
   assert.ok(provPosted.some((m) => m.uncensoredWhisperResolution && JSON.parse(m.uncensoredWhisperResolution).source === "text-model-provisional"));
+
+  // Firefox MV3 content scripts load text-model.bin via background.js when content-script fetch is blocked.
+  const bgTimers = [];
+  const bgSeg = { textContent: "what the [__] are you doing", contains() { return false; } };
+  const bgCtx = {
+    URL, Float32Array, Int32Array, Uint8Array, Int8Array, DataView, ArrayBuffer, TextDecoder, Map, Set, Promise, Math, console,
+    location: { href: "https://www.youtube.com/watch?v=bgtest" },
+    document: {
+      querySelector(sel) { return sel === "video" ? { currentTime: 0, addEventListener() {}, removeEventListener() {} } : {}; },
+      querySelectorAll(sel) { return sel === ".ytp-caption-segment" ? [bgSeg] : []; }
+    },
+    addEventListener() {},
+    requestAnimationFrame(cb) { cb(); },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout(cb) { bgTimers.push(cb); return bgTimers.length; },
+    clearTimeout() {},
+    postMessage() {},
+    fetch() { return Promise.reject(new Error("cross-compartment wrapper")); },
+    browser: {
+      runtime: {
+        getURL(p) { return "moz-extension://test/" + p; },
+        sendMessage(msg) {
+          if (msg.type === "loadTextModel") return Promise.resolve({ ok: true, buffer: realBuf });
+          return Promise.resolve({ ok: true, ready: true });
+        }
+      }
+    },
+    UncensoredRules: require("../src/rules")
+  };
+  vm.createContext(bgCtx);
+  vm.runInContext(textModelSource, bgCtx);
+  vm.runInContext(audioSource, bgCtx);
+  bgCtx.UncensoredAudioInference.setOptions({ videoId: "bgtest", audioEnabled: false, rulesEnabled: true, whisperEnabled: false, whisperFirst: false });
+  bgCtx.UncensoredAudioInference.rememberTimedTextData({
+    tokens: [{ tokenIndex: 0, eventIndex: 0, eventTokenIndex: 0, timeSeconds: 5, context: "what the [__] are you doing", deterministicWord: "fuck", deterministicAmbiguous: false }],
+    timeline: [{ eventIndex: 0, startTime: 0, endTime: 8, text: "what the [__] are you doing", firstTokenIndex: 0, tokenCount: 1 }]
+  }, "lang=en&kind=asr", "bgtest");
+  for (let step = 0; step < 12; step += 1) {
+    await Promise.resolve();
+    while (bgTimers.length) bgTimers.shift()();
+  }
+  assert.equal(bgSeg.textContent, "what the fuck are you doing");
 });
 
 test("exported int8 text-model binary matches PyTorch quantized reference within 1e-4", (t) => {
