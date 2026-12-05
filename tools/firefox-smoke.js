@@ -77,6 +77,10 @@ function validate(events, config) {
     if (config.mode === 'rules') assert(events.some(e => e.type === 'log' && e.text.includes('captions analyzed')) &&
       captions.some(e => !/\[\s*__\s*\]/.test(e.text)), 'Rules analysis/visible output missing');
   }
+  if (['rules', 'rules-first'].includes(config.mode)) {
+    assert(events.some(e => e.type === 'log' && e.videoId === config.videoId &&
+      /text model loaded/.test(e.text)), 'Text model not loaded');
+  }
   if (!['off', 'rules'].includes(config.mode)) {
     assert(events.some(e => e.type === 'log' && e.videoId === config.videoId &&
       /whisper model (started|ready)/.test(e.text)), 'Worker not ready');

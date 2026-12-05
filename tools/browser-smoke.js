@@ -386,7 +386,8 @@ async function chromium() {
     if (versions.length) extensionPaths.push(path.join(ublockRoot, versions.at(-1)));
   }
   fs.rmSync(profile, { recursive: true, force: true });
-  const browser = launch("chromium", [
+  const chromiumBin = fs.existsSync("/usr/bin/chromium") ? "chromium" : "chromium-browser";
+  const browser = launch(chromiumBin, [
     `--remote-debugging-port=${chromiumPort}`, `--user-data-dir=${profile}`,
     `--load-extension=${extensionPaths.join(",")}`,
     `--disable-extensions-except=${extensionPaths.join(",")}`,
