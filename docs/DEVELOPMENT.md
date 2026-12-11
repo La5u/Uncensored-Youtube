@@ -2,8 +2,7 @@
 
 The README covers product behavior, architecture, metrics and the short build/test commands.
 This page holds the specialized corpus, benchmark, annotation and rule-discovery procedures.
-Do not copy metrics or session status here. Evidence gates live in [`RULES.md`](RULES.md),
-session state in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md), provenance semantics in
+Do not copy metrics or session status here. Evidence gates live in [`RULES.md`](RULES.md), provenance semantics in
 [`CAPTION_CORPUS_AUDIT.md`](CAPTION_CORPUS_AUDIT.md), auxiliary text sources in
 [`OPENSUBTITLES_EXPANDED_AUX.md`](OPENSUBTITLES_EXPANDED_AUX.md) and
 [`SBCSAE_CORPUS.md`](SBCSAE_CORPUS.md).
@@ -112,8 +111,7 @@ jq '.fixtures[] | select(.reviewRecommended) | {name, scoredCount, unscoredCount
 
 Historical `_manual` files may hold manual or alternate automatic ground truth: always pass
 `--pairClass` to keep `manual-auto`, `auto-auto`, `synthetic` and `unknown` separate.
-Prospective evaluation requires the frozen canonical-ID manifest (aggregates only; see
-AGENTS.md):
+Prospective evaluation requires the frozen canonical-ID manifest (aggregates only):
 
 ```sh
 node tools/evaluate-whisper-only.js --mode rules-only --discoverPaired true \

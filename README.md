@@ -152,8 +152,7 @@ order is stable because Whisper uses it to break ties.
   creator-diverse audio labels.
 - Re-run the caption audit after vocabulary changes; keep visible automatic
   labels in `NOT_CENSORED_WORDS` and regenerate synthetic fixtures deliberately.
-- Follow [`docs/SESSION_HANDOFF.md`](docs/SESSION_HANDOFF.md) for current state and
-  next steps; rule evidence gates are in [`docs/RULES.md`](docs/RULES.md).
+- Rule evidence gates are in [`docs/RULES.md`](docs/RULES.md).
 
 ## Limitations
 

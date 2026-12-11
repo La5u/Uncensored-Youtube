@@ -113,7 +113,7 @@
 
   var SOT = [50257, 50362]; // <|startoftranscript|><|notimestamps|>
   var PAD = 50256;
-  // Calibrated 2026-09-24 on development audio (docs/SESSION_HANDOFF.md): fill only
+  // Calibrated 2026-09-24 on development audio: fill only
   // when the best candidate's log probability after the caption prefix is ≥ -4.
   var MIN_LOG_PROB = -4;
   // Each batch row copies the window's cross-attention cache; keep batches small.

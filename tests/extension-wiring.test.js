@@ -105,7 +105,7 @@ test("9. AMO source notes name both current release archives", () => {
   ]);
 });
 
-for (const file of ["docs/RULES.md", "docs/SESSION_HANDOFF.md"]) {
+for (const file of ["docs/RULES.md"]) {
   test(`11. ${file} documents the generated rule group's release status`, () => {
     assert.match(read(file), /1\.6\.3 disables the generated word-class group and retains the diagnostic miner/);
   });
