@@ -11,11 +11,11 @@ Use the popup switch to stop all processing. The slider defaults to **Automatic*
 | --- | --- | --- |
 | Rules only | Fill from caption context; uncertain slots abstain. | Minimal |
 | Rules first | Rules fill what they can; Whisper scores only unfilled or ambiguous slots. | Moderate |
-| Automatic | Whisper first on devices fast enough for it, otherwise Rules first. | Moderate or high |
+| Automatic | Selects a mode for the next video based on device speed. | Moderate or high |
 | Whisper first | Rules fill instantly and Whisper checks every slot. | High |
 | Whisper only | Local Whisper only. | High |
 
-Automatic starts with **Rules first**. After five timed windows, it selects **Whisper first** if the median of the last 15 windows fits within 0.74 s per window plus 0.64 s per blank. Timings are device-specific and exclude the first window after model load. The popup shows “measuring” until it can predict the next video’s mode.
+Automatic starts with **Rules first**. After five timed windows, it selects **Whisper first** if the median of the last 15 windows fits within 0.74 s per window plus 0.64 s per blank. Timings are device-specific and exclude the first window after model load. The popup shows “measuring” during calibration.
 
 Older settings carry over. Enabling both switches selects Automatic. Off or both switches off disables the extension with Automatic selected. The evaluator calls Whisper first `rules+whisper`.
 
