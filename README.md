@@ -5,8 +5,7 @@ deaf and hard-of-hearing viewers. Audio, captions, and inference stay local.
 
 ## Modes
 
-A switch at the top of the popup turns the extension on or off (off leaves captions unchanged
-and does no work). The slider below it has five stops (default: **Automatic**, the middle):
+Use the popup switch to stop all processing. The slider defaults to **Automatic**.
 
 | Mode | Behavior | CPU load |
 | --- | --- | --- |
@@ -16,15 +15,9 @@ and does no work). The slider below it has five stops (default: **Automatic**, t
 | Whisper first | Rules fill instantly and Whisper checks every slot. | High |
 | Whisper only | Local Whisper only. | High |
 
-Automatic uses **Whisper first** on devices measured fast enough to fill without late words,
-otherwise (and until measured) **Rules first**. Each Whisper window's inference time (the
-first after model load excluded) is stored per device; once 5 windows are stored, Whisper first
-applies when the median of the last 15 is within 0.74 s per window + 0.64 s per blank (from a
-lateness replay of a real browser run). The popup’s Automatic card shows the next video’s choice
-("measuring" before 5 windows). Settings from older versions map to the matching mode
-(two switches both on → Automatic); a
-stored Off mode or both switches off becomes the switch off with the slider at Automatic.
-The evaluator's `rules+whisper` mode is "Whisper first".
+Automatic starts with **Rules first**. After five timed windows, it selects **Whisper first** if the median of the last 15 windows fits within 0.74 s per window plus 0.64 s per blank. Timings are device-specific and exclude the first window after model load. The popup shows “measuring” until it can predict the next video’s mode.
+
+Older settings carry over. Enabling both switches selects Automatic. Off or both switches off disables the extension with Automatic selected. The evaluator calls Whisper first `rules+whisper`.
 
 <!-- evaluation-metrics:start -->
 ### Current evaluation metrics
