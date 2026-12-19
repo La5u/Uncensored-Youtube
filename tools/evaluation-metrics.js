@@ -471,7 +471,7 @@ function render(data) {
   const staleRows = data.rows.filter((row) => row.stale || row.superseded);
   if (staleRows.length) {
     const current = currentFingerprints();
-    caveats.push("Rows marked stale/superseded are historical diagnostics, not current-code benchmark results. " +
+    caveats.push("Rows marked stale/superseded describe older versions of the code. " +
       `Current evaluator fingerprints: rules ${current.rulesFingerprint}, aux ${current.rulesAuxFingerprint}, engine ${current.rulesEngineFingerprint}.`);
   }
   return [

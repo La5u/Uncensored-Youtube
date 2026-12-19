@@ -51,7 +51,7 @@ assert.deepStrictEqual(
 assert.strictEqual(strictProvenanceRequested({ strictProvenance: true }), true);
 assert.match(render(data), /Historical validation \(unverified\) \| diagnostic \| 9/);
 assert.strictEqual(data.rows.find((row) => row.id === "held-out-validation").status, "diagnostic");
-assert.match(render(data), /stale\/superseded.*not current-code benchmark results/);
+assert.match(render(data), /stale\/superseded.*describe older versions of the code/);
 assert.throws(() => validate({ ...data, rows: [{ ...manual, precision: 0 }] }), /Stale precision/);
 for (const status of ["held-out-validation", "held-out-test"]) {
   for (const strictProvenance of [false, true]) {

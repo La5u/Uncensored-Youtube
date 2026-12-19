@@ -48,7 +48,7 @@ The canonical snapshot is [`docs/evaluation-metrics.json`](docs/evaluation-metri
 
 Development rows are in-sample.
 No held-out test score is available.
-Rows marked stale/superseded are historical diagnostics, not current-code benchmark results. Current evaluator fingerprints: rules 4356:39:d9bx96, aux 7bu55f, engine vtg6vh.
+Rows marked stale/superseded describe older versions of the code. Current evaluator fingerprints: rules 4356:39:d9bx96, aux 7bu55f, engine vtg6vh.
 <!-- evaluation-metrics:end -->
 
 The later [frozen audio comparison](docs/FROZEN_AUDIO_EXPERIMENT.md) is documented
@@ -216,8 +216,8 @@ npm run test:firefox -- --mode=whisper --rate=1 --seek=20:45 --until=90 \
 
 Expected words are optional except in `rules` mode. See
 [Firefox smoke details](docs/DEVELOPMENT.md#native-firefox-smoke) for dependencies,
-isolation, evidence, and artifacts. This is a runtime diagnostic, not accuracy
-validation of every mode.
+isolation, evidence, and artifacts. The smoke test checks that the extension runs.
+Accuracy requires separate tests for each mode.
 
 Chromium separately covers multiple SPA redirects (requires network and Chromium;
 keep `--workspace` or use safe headless execution):
