@@ -21,10 +21,8 @@ const {
 
 const root = path.join(__dirname, "..");
 const PAIR_CLASSES = new Set(["manual-auto", "auto-auto", "synthetic", "unknown", "conflict"]);
-const DEFAULT_PAIR_CLASSES = new Set(["manual-auto"]);
+const EVIDENCE_PAIR_CLASSES = new Set(["synthetic", "manual-auto"]);
 const RECOMMENDATION_ORDER = { remove: 0, retire: 1, narrow: 2, candidate: 3, keep: 4, abstain: 5 };
-// Synthetic and auto-auto rows are diagnostic, not promotion evidence.
-const REAL_EVIDENCE_PAIR_CLASS = "manual-auto";
 
 function ruleId(rule) {
   return `${rule.groupId || "rule"}:${rule.priority ?? ""}`;
@@ -330,6 +328,58 @@ function addBucket(bucket, row, attempted, correct) {
   if (correct) bucket.correct += 1;
 }
 
+function emptyDeletion() {
+  return { attempts: 0, correct: 0, wrong: 0, correctLost: 0, wrongAvoided: 0, correctGained: 0, wrongIntroduced: 0 };
+}
+
+function addDeletion(without, attempted, correct, alternateAttempted, alternateCorrect) {
+  const wrong = attempted && !correct;
+  const alternateWrong = alternateAttempted && !alternateCorrect;
+  without.attempts += Number(alternateAttempted);
+  without.correct += Number(alternateCorrect);
+  without.wrong += Number(alternateWrong);
+  without.correctLost += Number(correct && !alternateCorrect);
+  without.wrongAvoided += Number(wrong && !alternateWrong);
+  without.correctGained += Number(!correct && alternateCorrect);
+  without.wrongIntroduced += Number(!wrong && alternateWrong);
+}
+
+function finishDeletion(without, baseline, attempts, correct) {
+  const attemptsDelta = without.attempts - attempts;
+  const correctDelta = without.correct - correct;
+  const afterAttempts = baseline.attempts + attemptsDelta;
+  const afterPrecision = afterAttempts ? (baseline.correct + correctDelta) / afterAttempts : 0;
+  return {
+    ...without,
+    precision: without.attempts ? without.correct / without.attempts : 0,
+    attemptsDelta,
+    correctDelta,
+    precisionDelta: afterPrecision - baseline.precision
+  };
+}
+
+function emptyEvidence() {
+  return { ...emptyBucket(), creators: new Set(), candidateCorrectCount: 0, without: emptyDeletion() };
+}
+
+function finishEvidence(stat, bucket, baseline) {
+  const { creators, ...counts } = bucket;
+  const evidence = finishBucket(counts);
+  evidence.creatorCount = creators.size;
+  evidence.candidatePrecision = evidence.scoredRows ? evidence.candidateCorrectCount / evidence.scoredRows : 0;
+  evidence.qualityGate = evaluator.ruleQualityGate({
+    template: stat.template,
+    matchedCount: evidence.scoredRows,
+    candidateCount: stat.candidates.length || 1,
+    creatorCount: evidence.creatorCount,
+    precision: evidence.precision,
+    // Older evaluators read this slot for multi-answer rules. Gate only the observed choice.
+    candidatePrecision: evidence.precision
+  });
+  evidence.without = finishDeletion(evidence.without, baseline, evidence.attempts, evidence.correct);
+  return evidence;
+}
+
 function emptyRule(definition) {
   return {
     ruleId: ruleId(definition),
@@ -344,11 +394,6 @@ function emptyRule(definition) {
     evidenceCandidateCorrectCount: 0,
     evidenceAttemptedCount: 0,
     evidenceCorrectCount: 0,
-    realEvidenceMatchedCount: 0,
-    realEvidenceCandidateCorrectCount: 0,
-    realEvidenceAttemptedCount: 0,
-    realEvidenceCorrectCount: 0,
-    realEvidenceCreators: new Set(),
     conflictMatchedCount: 0,
     attemptedCount: 0,
     correctCount: 0,
@@ -359,16 +404,14 @@ function emptyRule(definition) {
     expectedCounts: {},
     predictedCounts: {},
     creatorCounts: new Map(),
-    pairClasses: {},
+    pairClasses: { synthetic: emptyEvidence(), "manual-auto": emptyEvidence() },
     sources: {},
     overlapRules: {},
     examples: { correct: [], wrong: [], changed: [] },
     without: {
-      attempts: 0, correct: 0, wrong: 0, correctLost: 0, wrongAvoided: 0,
-      correctGained: 0, wrongIntroduced: 0, predictedCounts: {}, nextRuleCounts: {},
+      ...emptyDeletion(), predictedCounts: {}, nextRuleCounts: {},
       transitions: {}, overlapCount: 0
-    },
-    recommendationWithout: { attempts: 0, correct: 0, correctLost: 0, wrongAvoided: 0 }
+    }
   };
 }
 
@@ -377,8 +420,7 @@ function increment(object, key) {
   object[name] = (object[name] || 0) + 1;
 }
 
-function creatorBucket(stat, row) {
-  const key = creatorKey(row) || "unknown";
+function creatorBucket(stat, row, key) {
   const bucket = stat.creatorCounts.get(key) || {
     creator: row.creator || key,
     creatorId: row.creatorId || "",
@@ -395,8 +437,7 @@ function creatorBucket(stat, row) {
 
 function addRuleOutcome(stat, row, choice, correct, candidateCorrect) {
   const scored = row.expected.length > 0;
-  const evidenceEligible = scored && row.pairClass !== "conflict";
-  const realEvidenceEligible = scored && row.pairClass === REAL_EVIDENCE_PAIR_CLASS;
+  const evidenceEligible = scored && EVIDENCE_PAIR_CLASSES.has(row.pairClass);
   const attempted = Boolean(choice.word);
   stat.matchedCount += 1;
   stat.scoredMatchedCount += Number(scored);
@@ -404,31 +445,29 @@ function addRuleOutcome(stat, row, choice, correct, candidateCorrect) {
   stat.evidenceCandidateCorrectCount += Number(evidenceEligible && candidateCorrect);
   stat.evidenceAttemptedCount += Number(evidenceEligible && attempted);
   stat.conflictMatchedCount += Number(scored && row.pairClass === "conflict");
-  stat.realEvidenceMatchedCount += Number(realEvidenceEligible);
-  stat.realEvidenceCandidateCorrectCount += Number(realEvidenceEligible && candidateCorrect);
-  stat.realEvidenceAttemptedCount += Number(realEvidenceEligible && attempted);
   stat.attemptedCount += Number(scored && attempted);
   stat.unlabeledAttemptedCount += Number(!scored && attempted);
   stat.correctCount += Number(scored && correct);
   stat.evidenceCorrectCount += Number(evidenceEligible && correct);
-  stat.realEvidenceCorrectCount += Number(realEvidenceEligible && correct);
-  if (realEvidenceEligible && creatorKey(row)) {
-    stat.realEvidenceCreators.add(creatorKey(row));
-  }
   stat.wrongCount += Number(scored && attempted && !correct);
   stat.abstainedCount += Number(!attempted);
   stat.candidateCorrectCount += Number(scored && candidateCorrect);
   row.expected.forEach((word) => increment(stat.expectedCounts, normalized(word)));
   if (choice.word) increment(stat.predictedCounts, normalized(choice.word));
-  const creator = creatorBucket(stat, row);
+  const key = creatorKey(row);
+  const creator = creatorBucket(stat, row, key || "unknown");
   creator.matched += 1;
   creator.scored += Number(scored);
-  creator.labeledEvidence += Number(evidenceEligible && Boolean(creatorKey(row)));
+  creator.labeledEvidence += Number(evidenceEligible && Boolean(key));
   creator.attempts += Number(scored && attempted);
   creator.correct += Number(scored && correct);
   creator.wrong += Number(scored && attempted && !correct);
   const pair = stat.pairClasses[row.pairClass] || (stat.pairClasses[row.pairClass] = emptyBucket());
   addBucket(pair, row, attempted, correct);
+  if (evidenceEligible) {
+    if (key) pair.creators.add(key);
+    pair.candidateCorrectCount += Number(candidateCorrect);
+  }
   for (const source of row.auditSourceKinds || row.sourceKinds || []) {
     const sourceBucket = stat.sources[source] || (stat.sources[source] = emptyBucket());
     addBucket(sourceBucket, row, attempted, correct);
@@ -439,6 +478,7 @@ function addRuleOutcome(stat, row, choice, correct, candidateCorrect) {
     context: row.context,
     expected: row.expected,
     predicted: choice.word || "",
+    pairClass: row.pairClass,
     creator: row.creator || "unknown",
     source: row.auditSourceKinds || row.sourceKinds
   };
@@ -537,11 +577,34 @@ function validateAuditInputs(reportPaths, provenanceReports) {
   return { reports, provenance };
 }
 
+function recommend(stat, selected) {
+  const { qualityGate, without } = selected;
+  if (!selected.scoredRows) {
+    return ["candidate", stat.conflictMatchedCount
+      ? "conflicting provenance excluded from evidence" : "no eligible labeled matches"];
+  }
+  if (!stat.evidenceSufficient) return ["candidate", "insufficient labeled or creator-diverse support"];
+  if (qualityGate.passed) return ["keep", "first-choice precision passes the quality gate"];
+  if (!selected.attempts) return ["abstain", "rule abstained on all labeled matches"];
+
+  // Custom minima permit exploratory deletion analysis, never admission.
+  if (without.correctLost === 0 && without.precisionDelta > 0) {
+    return ["remove", "coverage-preserving deletion improves precision"];
+  }
+  if (stat.precisionFirstEvidenceSufficient && without.correctLost > 0 &&
+      without.wrongAvoided > 0 && without.precisionDelta > 0) {
+    return ["retire", "first-choice quality gate failed and precision-first retirement avoids observed wrong outputs"];
+  }
+  if (!stat.precisionFirstEvidenceSufficient) return ["candidate", "insufficient support for the quality gate"];
+  if (without.correctDelta < 0) return ["narrow", "deletion loses correct answers while errors remain"];
+  return ["candidate", "first-choice precision fails the quality gate"];
+}
+
 function auditCurrentRules({
   fixturesDir = path.join(root, "test-fixtures"),
   reportPaths = DEFAULT_REPORTS,
   provenanceReports = defaultReports(root),
-  pairClasses = DEFAULT_PAIR_CLASSES,
+  pairClasses = EVIDENCE_PAIR_CLASSES,
   minimumMatches = 4,
   minimumCreators = 2
 } = {}) {
@@ -562,9 +625,8 @@ function auditCurrentRules({
   const definitions = allRuleDefinitions();
   const stats = new Map(definitions.map((definition) => [ruleId(definition), emptyRule(definition)]));
   const baseline = emptyBucket();
-  const recommendationBaseline = emptyBucket();
   const bySource = {};
-  const byPairClass = {};
+  const byPairClass = { synthetic: emptyBucket(), "manual-auto": emptyBucket() };
   const overlaps = new Map();
   const exclusions = { nonFaithfulContext: 0, slotConflict: 0, incompleteProvenance: 0 };
 
@@ -589,7 +651,6 @@ function auditCurrentRules({
     const attempted = Boolean(choice?.word);
     const correct = attempted && evaluator.isCorrect(choice.word, row.expected, row.context);
     addBucket(baseline, row, attempted, correct);
-    if (row.pairClass === REAL_EVIDENCE_PAIR_CLASS) addBucket(recommendationBaseline, row, attempted, correct);
     for (const source of row.auditSourceKinds || row.sourceKinds || []) addBucket(bySource[source] || (bySource[source] = emptyBucket()), row, attempted, correct);
     addBucket(byPairClass[row.pairClass] || (byPairClass[row.pairClass] = emptyBucket()), row, attempted, correct);
     if (!choice) return;
@@ -609,23 +670,12 @@ function auditCurrentRules({
     increment(stat.without.predictedCounts, normalized(alternateWord));
     increment(stat.without.nextRuleCounts, alternate?.ruleId || "<none>");
     increment(stat.without.transitions, `${normalized(choice.word) || "<none>"} -> ${normalized(alternateWord) || "<none>"}`);
-    const alternateAttempted = Boolean(alternateWord);
-    const alternateWrong = row.expected.length > 0 && alternateAttempted && !alternateCorrect;
-    const currentWrong = row.expected.length > 0 && attempted && !correct;
-    stat.without.attempts += Number(alternateAttempted && row.expected.length > 0);
-    stat.without.correct += Number(alternateCorrect);
-    stat.without.wrong += Number(alternateWrong);
-    // These are row-level effects, unlike correctDelta, which is aggregate net coverage.
-    stat.without.correctLost += Number(row.expected.length > 0 && correct && !alternateCorrect);
-    stat.without.wrongAvoided += Number(currentWrong && !alternateWrong);
-    stat.without.correctGained += Number(row.expected.length > 0 && !correct && alternateCorrect);
-    if (row.pairClass === REAL_EVIDENCE_PAIR_CLASS) {
-      stat.recommendationWithout.attempts += Number(alternateAttempted && row.expected.length > 0);
-      stat.recommendationWithout.correct += Number(alternateCorrect);
-      stat.recommendationWithout.correctLost += Number(row.expected.length > 0 && correct && !alternateCorrect);
-      stat.recommendationWithout.wrongAvoided += Number(currentWrong && !alternateWrong);
+    if (row.expected.length) {
+      const alternateAttempted = Boolean(alternateWord);
+      addDeletion(stat.without, attempted, correct, alternateAttempted, alternateCorrect);
+      const pair = stat.pairClasses[row.pairClass];
+      if (pair.without) addDeletion(pair.without, attempted, correct, alternateAttempted, alternateCorrect);
     }
-    stat.without.wrongIntroduced += Number(row.expected.length > 0 && !currentWrong && alternateWrong);
     if (alternate) {
       stat.without.overlapCount += 1;
       increment(stat.overlapRules, alternate.ruleId);
@@ -640,7 +690,7 @@ function auditCurrentRules({
       };
       edge.count += 1;
       const creator = creatorKey(row);
-      if (row.expected.length && row.pairClass !== "conflict" && creator) {
+      if (row.expected.length && EVIDENCE_PAIR_CLASSES.has(row.pairClass) && creator) {
         edge.creators.add(creator);
       }
       overlaps.set(edgeKey, edge);
@@ -658,98 +708,52 @@ function auditCurrentRules({
   });
 
   const baselineFinished = finishBucket(baseline);
-  const recommendationBaselineFinished = finishBucket(recommendationBaseline);
+  const finishedPairs = Object.fromEntries(Object.entries(byPairClass).map(([key, value]) => [key, finishBucket(value)]));
   const finalized = [...stats.values()].map((stat) => {
-    const afterAttempts = baseline.attempts - stat.attemptedCount + stat.without.attempts;
-    const afterCorrect = baseline.correct - stat.correctCount + stat.without.correct;
-    const precisionDelta = (afterAttempts ? afterCorrect / afterAttempts : 0) - baselineFinished.precision;
-    const correctDelta = afterCorrect - baseline.correct;
-    const recommendationAfterAttempts = recommendationBaseline.attempts - stat.realEvidenceAttemptedCount + stat.recommendationWithout.attempts;
-    const recommendationAfterCorrect = recommendationBaseline.correct - stat.realEvidenceCorrectCount + stat.recommendationWithout.correct;
-    const recommendationPrecisionDelta = (recommendationAfterAttempts
-      ? recommendationAfterCorrect / recommendationAfterAttempts : 0) - recommendationBaselineFinished.precision;
-    const recommendationCorrectDelta = recommendationAfterCorrect - recommendationBaseline.correct;
-    const creatorCount = [...stat.creatorCounts.values()].filter((bucket) => bucket.labeledEvidence > 0).length;
-    const evidence = stat.realEvidenceMatchedCount >= minimumMatches && stat.realEvidenceCreators.size >= minimumCreators;
-    const candidatePrecision = stat.evidenceMatchedCount
-      ? stat.evidenceCandidateCorrectCount / stat.evidenceMatchedCount : 0;
-    const realEvidenceCreatorCount = stat.realEvidenceCreators.size;
-    const realEvidencePrecision = stat.realEvidenceAttemptedCount
-      ? stat.realEvidenceCorrectCount / stat.realEvidenceAttemptedCount : 0;
-    const realEvidenceCandidatePrecision = stat.realEvidenceMatchedCount
-      ? stat.realEvidenceCandidateCorrectCount / stat.realEvidenceMatchedCount : 0;
-    const qualityGate = evaluator.ruleQualityGate({
-      template: stat.template,
-      matchedCount: stat.realEvidenceMatchedCount,
-      candidateCount: stat.candidates.length || 1,
-      precision: realEvidencePrecision,
-      candidatePrecision: realEvidenceCandidatePrecision,
-      creatorCount: realEvidenceCreatorCount
-    });
-    const qualityEvidence = stat.realEvidenceMatchedCount >= Math.max(
-      minimumMatches, qualityGate.minimumSupport
-    ) && realEvidenceCreatorCount >= Math.max(minimumCreators, qualityGate.minimumCreators);
-    let recommendation;
-    let reason;
-    if (!stat.evidenceMatchedCount || !evidence) {
-      recommendation = "candidate";
-      reason = !stat.realEvidenceMatchedCount
-        ? (stat.conflictMatchedCount ? "conflicting provenance excluded from evidence" : "no manual-auto labeled matches")
-        : "insufficient labeled or creator-diverse support";
-    } else if (stat.recommendationWithout.correctLost === 0 && recommendationPrecisionDelta > 0) {
-      recommendation = "remove";
-      reason = "coverage-preserving deletion improves manual-auto precision";
-    } else if (qualityEvidence && !qualityGate.deterministicPassed &&
-        stat.recommendationWithout.correctLost > 0 && stat.recommendationWithout.wrongAvoided > 0 && recommendationPrecisionDelta > 0) {
-      recommendation = "retire";
-      reason = "real evidence fails the deterministic quality gate; precision-first retirement avoids observed wrong outputs";
-    } else if (realEvidenceCandidatePrecision > realEvidencePrecision && stat.candidates.length > 1) {
-      recommendation = "candidate";
-      reason = "candidate set covers more labels than the forced choice";
-    } else if (stat.realEvidenceAttemptedCount === stat.realEvidenceCorrectCount) {
-      recommendation = stat.realEvidenceAttemptedCount === 0 ? "abstain" : "keep";
-      reason = stat.realEvidenceAttemptedCount === 0
-        ? "rule abstained on all labeled matches" : "no observed labeled errors";
-    } else if (recommendationCorrectDelta < 0) {
-      recommendation = "narrow";
-      reason = "deletion loses correct answers while errors remain";
-    } else {
-      recommendation = "keep";
-      reason = "deletion is not an aggregate improvement";
+    for (const [pairClass, bucket] of Object.entries(stat.pairClasses)) {
+      stat.pairClasses[pairClass] = EVIDENCE_PAIR_CLASSES.has(pairClass)
+        ? finishEvidence(stat, bucket, finishedPairs[pairClass]) : finishBucket(bucket);
     }
+    const primary = stat.pairClasses.synthetic;
+    const secondary = stat.pairClasses["manual-auto"];
+    // Keep the historical realEvidence fields specific to manual-auto.
+    stat.realEvidenceMatchedCount = secondary.scoredRows;
+    stat.realEvidenceAttemptedCount = secondary.attempts;
+    stat.realEvidenceCorrectCount = secondary.correct;
+    stat.realEvidenceCandidateCorrectCount = secondary.candidateCorrectCount;
+    stat.realEvidenceCreatorCount = secondary.creatorCount;
+    stat.realEvidencePrecision = secondary.precision;
+    stat.realEvidenceCandidatePrecision = secondary.candidatePrecision;
+
+    // Support alone decides whether manual-auto may substitute, even if the
+    // primary fails precision or creator diversity. CLI minima never switch tiers.
+    stat.recommendationPairClass = primary.scoredRows >= primary.qualityGate.minimumSupport || !secondary.scoredRows
+      ? "synthetic" : "manual-auto";
+    const selected = stat.pairClasses[stat.recommendationPairClass];
+    stat.qualityGate = selected.qualityGate;
+    stat.recommendationWithout = selected.without;
+    stat.evidenceSufficient = selected.scoredRows >= minimumMatches && selected.creatorCount >= minimumCreators;
+    stat.precisionFirstEvidenceSufficient = stat.evidenceSufficient &&
+      selected.scoredRows >= stat.qualityGate.minimumSupport && selected.creatorCount >= stat.qualityGate.minimumCreators;
+    [stat.recommendation, stat.recommendationReason] = recommend(stat, selected);
     stat.creatorCounts = Object.fromEntries([...stat.creatorCounts.entries()].sort(([left], [right]) => left.localeCompare(right)));
     Object.values(stat.creatorCounts).forEach((bucket) => {
       bucket.precision = bucket.attempts ? bucket.correct / bucket.attempts : 0;
     });
-    Object.values(stat.pairClasses).forEach((bucket) => Object.assign(bucket, finishBucket(bucket)));
     Object.values(stat.sources).forEach((bucket) => Object.assign(bucket, finishBucket(bucket)));
     stat.precision = stat.attemptedCount ? stat.correctCount / stat.attemptedCount : 0;
     stat.coverage = stat.scoredMatchedCount ? stat.correctCount / stat.scoredMatchedCount : 0;
-    stat.candidatePrecision = candidatePrecision;
-    stat.creatorCount = creatorCount;
-    stat.realEvidenceCreatorCount = realEvidenceCreatorCount;
-    stat.realEvidencePrecision = realEvidencePrecision;
-    stat.realEvidenceCandidatePrecision = realEvidenceCandidatePrecision;
-    stat.precisionFirstEvidenceSufficient = qualityEvidence;
-    stat.qualityGate = qualityGate;
+    stat.candidatePrecision = stat.evidenceMatchedCount
+      ? stat.evidenceCandidateCorrectCount / stat.evidenceMatchedCount : 0;
+    stat.creatorCount = Object.values(stat.creatorCounts).filter((bucket) => bucket.labeledEvidence > 0).length;
+    stat.namedCreatorCount = stat.creatorCount;
+    stat.without = finishDeletion(stat.without, baselineFinished, stat.attemptedCount, stat.correctCount);
+    stat.without.nextRuleCount = Object.values(stat.without.nextRuleCounts).reduce((sum, value) => sum + value, 0);
     stat.correctLost = stat.without.correctLost;
     stat.wrongAvoided = stat.without.wrongAvoided;
-    stat.aggregatePrecisionDelta = precisionDelta;
-    stat.namedCreatorCount = creatorCount;
-    stat.evidenceSufficient = evidence;
+    stat.aggregatePrecisionDelta = stat.without.precisionDelta;
     stat.overlapCount = stat.without.overlapCount;
     stat.overlapRate = stat.matchedCount ? stat.overlapCount / stat.matchedCount : 0;
-    stat.without = {
-      ...stat.without,
-      precision: stat.without.attempts ? stat.without.correct / stat.without.attempts : 0,
-      correctDelta,
-      attemptsDelta: afterAttempts - baseline.attempts,
-      precisionDelta,
-      nextRuleCount: Object.values(stat.without.nextRuleCounts).reduce((sum, value) => sum + value, 0)
-    };
-    stat.recommendation = recommendation;
-    stat.recommendationReason = reason;
-    delete stat.realEvidenceCreators;
     return stat;
   }).sort((left, right) => (RECOMMENDATION_ORDER[left.recommendation] ?? Number.MAX_SAFE_INTEGER) -
     (RECOMMENDATION_ORDER[right.recommendation] ?? Number.MAX_SAFE_INTEGER) ||
@@ -757,13 +761,13 @@ function auditCurrentRules({
 
   const toPublicEdge = (edge) => ({ ...edge, creators: [...edge.creators].sort(), creatorCount: edge.creators.size });
   const finishedSources = Object.fromEntries(Object.entries(bySource).map(([key, value]) => [key, finishBucket(value)]));
-  const finishedPairs = Object.fromEntries(Object.entries(byPairClass).map(([key, value]) => [key, finishBucket(value)]));
   return {
     version: 2,
     audit: "current-rule-audit",
     limitations: {
       ruleClaims: "faithful original fixture contexts only",
       counterfactualClaims: "faithful original fixture contexts only",
+      recommendations: "Only recommendationPairClass determines qualityGate and recommendationWithout. Pooled counts and without are diagnostic.",
       archivedTransformedContextsExcluded: exclusions.nonFaithfulContext,
       slotConflictsExcluded: exclusions.slotConflict,
       incompleteProvenanceExcluded: exclusions.incompleteProvenance
@@ -827,7 +831,7 @@ function parseArgs(argv) {
     fixturesDir: "test-fixtures",
     reportPaths: DEFAULT_REPORTS.slice(),
     provenanceReports: defaultReports(root),
-    pairClasses: new Set(DEFAULT_PAIR_CLASSES),
+    pairClasses: new Set(EVIDENCE_PAIR_CLASSES),
     output: "",
     minimumMatches: 4,
     minimumCreators: 2
