@@ -363,24 +363,43 @@ test("2. Repeated nonoverlapping cues resolve the active blank while overlapping
   assert.strictEqual(overlapSegment.textContent, raw);
 });
 
-test("Overlapping cues display only the positions where all active audio answers agree", async () => {
-  const h = makeHarness([done => done({ decision: { decisions: ["shit", "fuck", "shit", "shit"]
-    .map(word => ({ word, evidence: "candidate-score" })) } })]);
-  const raw = "say [__] and [__] now";
-  h.segments.push({ textContent: raw });
-  h.audio.setOptions({ whisperFirst: true });
-  h.addAudio(5);
-  h.audio.rememberTimedTextData({
-    tokens: [0, 1, 2, 3].map(i => ({ ...h.token(i, Math.floor(i / 2), 1 + i / 10),
-      context: raw, eventTokenIndex: i % 2, deterministicWord: "fuck" })),
-    timeline: [timedCue(raw, 0, 3, 0), timedCue(raw, 0.5, 4, 2)]
-  }, "track-a");
-  assert.strictEqual(h.segments[0].textContent, raw, "unconfirmed rules do not pin either cue");
+test("A long cue cannot hide a later active row outside the context radius", async () => {
+  const h = makeHarness([done => done({ decision: { decisions: [{ word: "shit", evidence: "candidate-score" }] } })]);
+  const raw = "here [__] now";
+  const timeline = [timedCue("opening", 0, 15)];
+  for (let i = 1; i <= 6; i++) timeline.push(timedCue(i === 5 ? raw : "line " + i, 2 * i - 1, 2 * i + 1));
+  h.audio.setOptions({ rulesEnabled: false });
+  h.video.currentTime = 10;
+  h.addAudio(14);
+  h.audio.rememberTimedTextData({ tokens: [{ ...h.token(0, 5, 10), context: raw }], timeline }, "a");
   await h.advance(0);
-  assert.strictEqual(h.segments[0].textContent, raw.replace("[__]", "shit"), "only the first slot agrees");
-  h.video.currentTime = 3.5;
-  assert.strictEqual(h.renderCaption(raw), "say shit and shit now", "one active cue now");
+  assert.strictEqual(h.renderCaption(raw), "here shit now");
 });
+
+for (const mode of ["whisper-first", "whisper", "rules-first"]) {
+  test(mode + " displays only the positions where all active audio answers agree", async () => {
+    const answers = ["shit", "fuck", "shit", "shit"];
+    const h = makeHarness(answers.map(() => done => {
+      const { slots } = h.messages.at(-1).data.options;
+      done({ decision: { decisions: slots.map(s => ({ word: answers[s.tokenIndex], evidence: "candidate-score" })) } });
+    }));
+    const raw = "say [__] and [__] now";
+    h.segments.push({ textContent: raw });
+    if (mode === "rules-first") h.textWorker((data, done) => done({ word: "shit", p: 0.4 }));
+    h.audio.setOptions({ rulesEnabled: mode !== "whisper", whisperFirst: mode === "whisper-first" });
+    h.addAudio(5);
+    h.audio.rememberTimedTextData({
+      tokens: [0, 1, 2, 3].map(i => ({ ...h.token(i, Math.floor(i / 2), 1 + i / 10),
+        context: raw, eventTokenIndex: i % 2, deterministicWord: "fuck" })),
+      timeline: [timedCue(raw, 0, 3, 0), timedCue(raw, 0.5, 4, 2)]
+    }, "track-a");
+    assert.strictEqual(h.segments[0].textContent, raw, "unconfirmed rules do not pin either cue");
+    await h.advance(0);
+    assert.strictEqual(h.segments[0].textContent, raw.replace("[__]", "shit"), "only the first slot agrees");
+    h.video.currentTime = 3.5;
+    assert.strictEqual(h.renderCaption(raw), "say shit and shit now", "one active cue now");
+  });
+}
 
 test("Whisper first keeps only painted rules stable and still fills sibling slots", async () => {
   for (const timing of ["early", "before frame", "hidden", "hidden span", "restored tab", "late"]) {
@@ -883,34 +902,67 @@ test("Rules-only to Whisper-only mode switch clears text-model fill and runs Whi
   assert.strictEqual(segment.textContent, "what the shit");
 });
 
-test("Turning Sound check off after a cascade hit retries from retained PCM without adding more audio", async () => {
-  const h = makeHarness([
-    (callback) => callback({ decision: { decisions: [
-      { word: "shit", evidence: "acoustic-head", head: { word: "shit", p: 0.98 } }
-    ] } }),
-    (callback) => callback({ decision: { decisions: [
-      { word: "fuck", evidence: "candidate-score" }
-    ] } })
-  ]);
-  const raw = "say [__] now";
-  const segment = { textContent: raw };
-  h.segments.push(segment);
-  h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true, acousticHead: true });
-  h.addAudio();
-  h.audio.rememberTimedTextData({
-    tokens: [h.token(0)],
-    timeline: [timedCue(raw, 0, 3, 0)]
-  }, "track-a", "video-a");
-  await h.advance(0);
-  assert.strictEqual(segment.textContent, "say shit now");
-  assert.strictEqual(h.audio.mediaAudio.segments.length, 0);
+for (const mode of ["whisper-first", "whisper", "rules-first"]) {
+  test(mode + " keeps both answers through repeated Sound check changes after a cascade hit", async () => {
+    const h = makeHarness([
+      (callback) => callback({ decision: { decisions: [
+        { word: "shit", evidence: "acoustic-head", head: { word: "shit", p: 0.98 } }
+      ] } }),
+      (callback) => callback({ decision: { decisions: [
+        { word: "fuck", evidence: "candidate-score" }
+      ] } })
+    ]);
+    const raw = "say [__] now";
+    const segment = { textContent: raw };
+    h.segments.push(segment);
+    if (mode === "rules-first") h.textWorker((data, done) => done({ word: "shit", p: 0.4, probs: new Float32Array(65) }));
+    const setSound = acousticHead => h.audio.setOptions({
+      rulesEnabled: mode !== "whisper", whisperFirst: mode === "whisper-first", whisperEnabled: true, acousticHead
+    });
+    setSound(true);
+    h.addAudio();
+    h.audio.rememberTimedTextData({
+      tokens: [h.token(0)],
+      timeline: [timedCue(raw, 0, 3, 0)]
+    }, "track-a", "video-a");
+    await h.advance(0);
+    assert.strictEqual(segment.textContent, "say shit now");
+    assert.strictEqual(h.audio.mediaAudio.segments.length, 0);
 
-  // Turn Sound check off without adding more audio: retained PCM runs the decoder.
-  h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true, acousticHead: false });
-  await h.advance(0);
-  const requests = h.messages.filter((m) => m.type === "transcribe");
-  assert.deepStrictEqual(requests.map((r) => r.data.options.acousticHead), [true, false]);
-  assert.strictEqual(segment.textContent, "say fuck now");
+    // Turn Sound check off without adding more audio: retained PCM runs the decoder.
+    setSound(false);
+    await h.advance(0);
+    const requests = h.messages.filter((m) => m.type === "transcribe");
+    assert.deepStrictEqual(requests.map((r) => r.data.options.acousticHead), [true, false]);
+    assert.strictEqual(segment.textContent, "say fuck now");
+    for (const enabled of [true, false, true]) {
+      setSound(enabled);
+      await h.advance(0);
+      assert.strictEqual(segment.textContent, enabled ? "say shit now" : "say fuck now");
+      assert.strictEqual(h.audio.pendingTokenValues().length, 0);
+      assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, 2);
+    }
+  });
+}
+
+test("A prefilled word with an attached suffix keeps sibling markers aligned", async () => {
+  for (const suffix of ["", "'s", "’S", "ing"]) {
+    const h = makeHarness([done => done({ decision: { decisions: ["fuck", "shit"]
+      .map(word => ({ word, evidence: "candidate-score" })) } })]);
+    const raw = "what the [__]" + suffix + " that [__]";
+    h.audio.setOptions({ rulesEnabled: false });
+    h.addAudio(4);
+    h.audio.rememberTimedTextData({
+      tokens: [h.token(0), h.token(1, 0, 1.2)].map(token => ({ ...token, context: raw })),
+      timeline: [timedCue(raw, 0, 3)]
+    }, "a");
+    await h.advance(0);
+    const resolved = "what the fuck" + suffix + " that shit";
+    assert.strictEqual(h.renderCaption(raw.replace("[__]", "fuck")), resolved);
+    assert.strictEqual(h.renderCaption(raw), resolved);
+    const mismatch = raw.replace("[__]", "fake");
+    assert.strictEqual(h.renderCaption(mismatch), mismatch);
+  }
 });
 
 test("3. Whisper posts a decision for a slot with a suffix", async () => {

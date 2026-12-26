@@ -935,7 +935,7 @@
         return { word: decision.word, evidence: decision.evidence, decoderWord: decision.decoderWord,
           decoderSkipped: decoderSkipped, textAssisted: textAssisted,
           retryWindow: decoderSkipped || textAssisted ? { pcm: pcm, startTime: startTime } : null,
-          headConsulted: Boolean(decision.head),
+          headConsulted: decoderSkipped || Boolean(decision.head),
           headAttemptGeneration: acousticHead ? headAttemptGeneration : undefined };
       });
     });
@@ -966,6 +966,7 @@
     } else if (supersedesDecision) {
       notifyTimedTextResolution(token, "", "media", "none");
     }
+    return audioWord;
   }
 
   function contextWordForToken(token) {
@@ -1087,17 +1088,24 @@
         if (!tokenIsCurrent(token)) return;
         var decision = decisions[index];
         var key = token.cacheKey;
-        var supersedesDecision = audioDecisions.has(key);
-        retryAudio.delete(key);
+        var previous = audioDecisions.get(key);
+        // A head-only cascade hit has no decoder answer. Toggling Sound
+        // check off supplies that missing half without replacing the hit.
+        if (!options.acousticHead && previous && previous.decoderSkipped) {
+          previous.decoderWord = decision.evidence === "rule" ? "" : decision.word || "";
+          previous.decoderSkipped = false;
+          decision = previous;
+        }
+        if (!decision.textAssisted) retryAudio.delete(key);
         if (decision.retryWindow) {
           retryAudio.set(key, Object.assign({ time: token.timeSeconds }, decision.retryWindow));
           delete decision.retryWindow;
         }
         audioDecisions.set(key, decision);
-        applyAudioDecision(token, decision, supersedesDecision);
-        if (decision.word && decision.evidence !== "rule") {
+        var audioWord = applyAudioDecision(token, decision, Boolean(previous));
+        if (audioWord) {
           // Positive lead: the word was ready before its caption could be displayed.
-          debugLog("whisper resolved", JSON.stringify(decision.word),
+          debugLog("whisper resolved", JSON.stringify(audioWord),
             "lead " + (token.timeSeconds - playheadSeconds()).toFixed(1) + "s");
         }
       });
@@ -1326,6 +1334,7 @@
 
   function nearbyTimelineWords(playhead) {
     var nearestIndex = -1;
+    var lastNearestIndex = -1;
     var nearestDistance = Infinity;
 
     captionTimeline.forEach(function findNearestEvent(event, index) {
@@ -1335,21 +1344,30 @@
       if (distance < nearestDistance) {
         nearestDistance = distance;
         nearestIndex = index;
+        lastNearestIndex = index;
+      } else if (distance === 0) {
+        // A long opening cue can overlap many newer rolling rows.
+        lastNearestIndex = index;
       }
     });
     if (nearestIndex < 0) return [];
 
     return captionTimeline.slice(
       Math.max(0, nearestIndex - TIMELINE_EVENT_RADIUS),
-      nearestIndex + TIMELINE_EVENT_RADIUS + 1
+      lastNearestIndex + TIMELINE_EVENT_RADIUS + 1
     ).filter(function nearPlayhead(event) {
       return event.endTime >= playhead - TIMELINE_TIME_RADIUS_SECONDS &&
         event.startTime <= playhead + TIMELINE_TIME_RADIUS_SECONDS;
     }).reduce(function flattenEvents(words, event) {
       var eventTokenIndex = 0;
+      var markers;
       captionWords(event.text).forEach(function appendWord(word) {
+        if (!markers && word === rules.CENSORED_TOKEN) markers = event.text.matchAll(CENSORED_TOKEN_GLOBAL_REGEX);
+        var marker = word === rules.CENSORED_TOKEN && markers.next().value;
+        var suffix = marker && event.text.slice(marker.index + marker[0].length).match(/^[a-z0-9']+/i);
         words.push({
           word: word,
+          suffix: suffix && suffix[0].toLowerCase(),
           active: event.startTime <= playhead && playhead < event.endTime,
           tokenIndex: word === rules.CENSORED_TOKEN ? event.firstTokenIndex + eventTokenIndex++ : -1
         });
@@ -1372,8 +1390,10 @@
       var anchors = 0;
       var active = true;
       var visibleSlot = 0;
-      var valid = visibleWords.every(function wordMatches(visibleWord, offset) {
-        var timelineWord = timelineWords[start + offset];
+      var cursor = start;
+      var valid = visibleWords.every(function wordMatches(visibleWord) {
+        var timelineWord = timelineWords[cursor++];
+        if (!timelineWord) return false;
         var resolution;
         active = active && timelineWord.active;
 
@@ -1386,7 +1406,17 @@
           return true;
         }
         resolution = resolutionForTokenIndex(timelineWord.tokenIndex);
-        return Boolean(resolution && normalizeContext(resolution.word) === visibleWord);
+        if (!resolution || !resolutionEnabled(resolution)) return false;
+        var resolved = normalizeContext(resolution.word);
+        if (resolved === visibleWord) return true;
+        // The raw timeline splits "[__]'s" at the marker. When the XHR
+        // already supplied its word, "word's" occupies one visible position.
+        if (timelineWord.suffix && resolved + timelineWord.suffix === visibleWord &&
+            timelineWords[cursor] && timelineWords[cursor].word === timelineWord.suffix) {
+          cursor++;
+          return true;
+        }
+        return false;
       });
 
       if (valid && mapping.length) {
@@ -1397,7 +1427,7 @@
     }
     var candidates = activeMatches.size ? activeMatches : matches;
     if (candidates.size === 1) return candidates.values().next().value;
-    if (!options.whisperFirst || activeMatches.size < 2) return null;
+    if (!options.whisperEnabled || activeMatches.size < 2) return null;
 
     // Overlapping rows can repeat the visible phrase. Only show audio that
     // agrees at this position in every active match. Never pin a guess here.
