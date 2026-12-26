@@ -219,7 +219,8 @@ const twoCandidateGate = evaluator.ruleQualityGate({
   template: "literal [__] rule", matchedCount: 6, candidateCount: 2,
   candidatePrecision: 0.92, precision: 0.89, creatorCount: 2
 });
-assert.strictEqual(twoCandidateGate.passed, true);
+assert.strictEqual(twoCandidateGate.passed, false);
+assert.strictEqual(twoCandidateGate.score, 0.89);
 assert.strictEqual(twoCandidateGate.deterministicPassed, false);
 assert.strictEqual(evaluator.ruleQualityGate({
   template: "literal [__] rule", matchedCount: 9, candidateCount: 3,
@@ -228,7 +229,24 @@ assert.strictEqual(evaluator.ruleQualityGate({
 assert.strictEqual(evaluator.ruleQualityGate({
   template: "frame <verb> [__]", matchedCount: 6, candidateCount: 2,
   candidatePrecision: 1, creatorCount: 2
-}).minimumSupport, 10);
+}).minimumSupport, 6);
+for (const [template, candidateCount, matchedCount, precision] of [
+  ["literal [__]", 1, 4, 0.90], ["frame <verb> [__]", 1, 5, 0.92],
+  ["* [__]", 1, 5, 0.92], ["[__]", 2, 6, 0.92],
+  ["[__]", 3, 10, 0.95], ["[__]", 4, 20, 0.97], ["[__]", 6, 20, 0.97]
+]) {
+  const metric = { template, candidateCount, matchedCount, precision, creatorCount: 2, candidatePrecision: 1 };
+  assert.ok(evaluator.ruleQualityGate(metric).passed);
+  assert.ok(evaluator.ruleQualityGate(metric).deterministicPassed);
+  assert.ok(!evaluator.ruleQualityGate({ ...metric, matchedCount: matchedCount - 1 }).passed);
+  assert.ok(!evaluator.ruleQualityGate({ ...metric, precision: precision - 0.001 }).passed);
+  assert.ok(!evaluator.ruleQualityGate({ ...metric, deterministicPrecision: precision - 0.001 }).deterministicPassed);
+  assert.ok(!evaluator.ruleQualityGate({ ...metric, pairClass: "conflict" }).passed);
+}
+assert.strictEqual(evaluator.ruleQualityGate({
+  template: "[__]", creatorCount: 2, matchedCount: 10, precision: 0.9,
+  deterministicAttemptedCount: 5, deterministicPrecision: 0.88
+}).deterministicPassed, false);
 assert.strictEqual(evaluator.ruleQualityGate({
   template: "literal [__] rule", matchedCount: 20, precision: 1, candidateCount: 1, creatorCount: 1
 }).passed, false);
@@ -535,6 +553,29 @@ assert.deepStrictEqual(summary.ruleMetrics, [{
     ] }
   ];
   assert.strictEqual(evaluator.summarize(makeRows({ source: "deterministic" })).ruleMetrics[0].qualityGate.deterministicPassed, true);
+  const aliases = makeRows({ source: "deterministic" });
+  for (const fixture of aliases) fixture.creatorId = "UCXGcEdl8PDZPpqB5zjLoQ2w";
+  aliases.push({ ...aliases[0], creatorId: "", creator: "N/A" });
+  aliases.push({ ...aliases[0], creatorId: "", creator: "Anonymous" });
+  const summary = evaluator.summarize(aliases);
+  assert.strictEqual(summary.creatorMacro.creatorCount, 1);
+  assert.strictEqual(summary.ruleMetrics[0].creatorCount, 1);
+  assert.strictEqual(summary.ruleMetrics[0].deterministicCreatorCount, 1);
+  assert.strictEqual(summary.ruleMetrics[0].qualityGate.passed, false);
+  const normalized = makeRows({});
+  normalized[1].creator = "  ＣＲＥＡＴＯＲ   a  ";
+  assert.strictEqual(evaluator.summarize(normalized).ruleMetrics[0].creatorCount, 1);
+  const incomplete = makeRows({});
+  incomplete[1].evidenceEligible = false;
+  assert.strictEqual(evaluator.summarize(incomplete).ruleMetrics[0].matchedCount, 2);
+  const nonAdmission = makeRows({}).map(f => ({ ...f, pairClass: "auto-auto" }));
+  assert.strictEqual(evaluator.summarize(nonAdmission).ruleMetrics[0].qualityGate.passed, false);
+  const recalled = evaluator.summarize(makeRows({
+    source: "any-candidate", candidateScoring: true, candidates: ["shit", "fuck"]
+  }).flatMap(f => [f, f])).ruleMetrics[0];
+  assert.strictEqual(recalled.candidatePrecision, 1);
+  assert.strictEqual(recalled.qualityGate.score, 0);
+  assert.strictEqual(recalled.qualityGate.passed, false);
   assert.strictEqual(evaluator.summarize(makeRows({ candidateScoring: true, source: "any-candidate" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
   assert.strictEqual(evaluator.summarize(makeRows({ source: "text-model" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
   assert.strictEqual(evaluator.summarize(makeRows({ source: "text-model-rule" })).ruleMetrics[0].qualityGate.deterministicPassed, false);
@@ -613,6 +654,19 @@ const multiTokenSummary = evaluator.summarize([
 ]).ruleMetrics[0];
 assert.strictEqual(multiTokenSummary.candidateCount, 1);
 assert.strictEqual(multiTokenSummary.qualityGate.minimumSupport, 4);
+
+test("Synthetic labels use exact slots and reject a mismatched reference timeline", () => {
+  const payload = (utf8, tStartMs = 10) => ({ events: [{ tStartMs, segs: [{ utf8 }] }] });
+  const body = JSON.stringify(payload("word [__] and [__]"));
+  const fixture = { pairClass: "synthetic" };
+  const tokens = [{ tokenIndex: 0 }, { tokenIndex: 1 }];
+  const reference = payload("word nothing and fuck");
+  assert.deepStrictEqual(evaluator.referenceLabels(fixture, body, tokens, reference), new Map([[1, "fuck"]]));
+  assert.strictEqual(evaluator.referenceLabels(fixture, body, tokens, payload("word shit and fuck", 11)), null);
+  assert.strictEqual(evaluator.referenceLabels(fixture, body, tokens, payload("wrong shit and fuck")), null);
+  assert.deepStrictEqual(evaluator.referenceLabels({ ...fixture, expectedByToken: { 1: ["shit"] } },
+    body, tokens, reference), new Map([[1, "shit"]]));
+});
 
 test("Strict transcript replay matches fresh scoring across limits and partial windows", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uncensored-replay-"));

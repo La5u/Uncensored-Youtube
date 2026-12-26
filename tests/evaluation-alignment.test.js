@@ -61,6 +61,10 @@ const contextAligned = align([
 ], contextEvents);
 assert.strictEqual(contextAligned.expected.get(10), "fuck");
 assert.strictEqual(contextAligned.expected.has(11), false);
+assert.deepStrictEqual(align([
+  { tokenIndex: 10, timeSeconds: 10, context: "unrelated [__]", rawContext: "they will [__] this is good" },
+  { tokenIndex: 11, timeSeconds: 10, context: "they will [__] this is good", rawContext: "they will [__]" }
+], contextEvents).expected, contextAligned.expected);
 
 const ordinaryWord = align([{
   tokenIndex: 12,

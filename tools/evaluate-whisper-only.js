@@ -9,7 +9,8 @@ const decision = require("../src/whisper-local");
 const acousticHead = require("../src/acoustic-head");
 const textModel = require("../src/text-model");
 const { align, manualSwearEvents } = require("./evaluation-alignment");
-const { buildProvenanceIndex, defaultReports } = require("./audit-caption-corpus");
+const { buildProvenanceIndex, defaultReports, directSlotLabels } = require("./audit-caption-corpus");
+const { creatorKey } = require("./shared");
 
 const root = path.join(__dirname, "..");
 const resolvePath = (value) => path.resolve(root, value);
@@ -320,35 +321,28 @@ function shouldTranscribeToken(token, mode, textPrediction) {
 }
 
 function ruleQualityGate(metric) {
-  const support = metric.matchedCount || 0;
   const candidateCount = metric.candidateCount || 1;
   const generalized = /[*…]|<[^>]+>/u.test(metric.template || "");
-  let minimumSupport = generalized ? 10 : 4;
-  let minimumPrecision = generalized ? 0.92 : support >= 6 ? 0.85 : 0.90;
-  const score = candidateCount > 1 ? metric.candidatePrecision : metric.precision;
-
-  if (!generalized && candidateCount === 1 && support >= 6) minimumSupport = 6;
-
-  if (candidateCount >= 4) {
-    minimumSupport = Math.max(minimumSupport, 20);
-    minimumPrecision = Math.max(minimumPrecision, 0.97);
-  } else if (candidateCount === 3) {
-    minimumSupport = Math.max(minimumSupport, 10);
-    minimumPrecision = Math.max(minimumPrecision, 0.95);
-  } else if (candidateCount === 2) {
-    minimumSupport = Math.max(minimumSupport, 6);
-    minimumPrecision = Math.max(minimumPrecision, 0.92);
+  // docs/RULES.md. Candidate recall never qualifies a first choice.
+  function thresholds(support) {
+    if (candidateCount >= 4) return [20, 0.97];
+    if (candidateCount === 3) return [10, 0.95];
+    if (candidateCount === 2) return [6, 0.92];
+    if (generalized) return [5, 0.92];
+    return support >= 6 ? [6, 0.85] : [4, 0.90];
   }
-  const evidencePassed = support >= minimumSupport && metric.creatorCount >= 2;
-  const deterministicMinimumPrecision = candidateCount === 1
-    ? minimumPrecision : candidateCount === 2 ? 0.90 : candidateCount === 3 ? 0.95 : 0.97;
+  const support = metric.matchedCount || 0;
+  const score = metric.precision ?? 0;
+  const [minimumSupport, minimumPrecision] = thresholds(support);
   const deterministicSupport = metric.deterministicAttemptedCount ?? support;
+  const [deterministicMinimumSupport, deterministicMinimumPrecision] = thresholds(deterministicSupport);
   const deterministicCreators = metric.deterministicCreatorCount ?? metric.creatorCount;
-  const deterministicPrecision = metric.deterministicPrecision ?? metric.precision;
-  const deterministicEvidencePassed = deterministicSupport >= minimumSupport && deterministicCreators >= 2;
+  const deterministicPrecision = metric.deterministicPrecision ?? score;
+  const eligible = metric.pairClass === undefined || ["synthetic", "manual-auto"].includes(metric.pairClass);
   return {
-    passed: evidencePassed && score >= minimumPrecision,
-    deterministicPassed: deterministicEvidencePassed && deterministicPrecision >= deterministicMinimumPrecision,
+    passed: eligible && support >= minimumSupport && metric.creatorCount >= 2 && score >= minimumPrecision,
+    deterministicPassed: eligible && deterministicSupport >= deterministicMinimumSupport &&
+      deterministicCreators >= 2 && deterministicPrecision >= deterministicMinimumPrecision,
     score,
     minimumSupport,
     minimumPrecision,
@@ -360,6 +354,21 @@ function ruleQualityGate(metric) {
 
 function allowedExpectedWords(expectedByToken) {
   return new Map([...expectedByToken].filter(([, word]) => ALLOWED_WORD_SET.has(word)));
+}
+
+function referenceLabels(fixture, body, tokens, manual) {
+  const configured = fixture.expectedByToken || {};
+  if (!manual && !Object.keys(configured).length) return new Map();
+  if (fixture.pairClass === "synthetic" && manual) {
+    const direct = directSlotLabels(JSON.parse(body), manual);
+    if (!direct || direct.slotCount !== tokens.length) return null;
+    for (const [index, words] of Object.entries(configured)) direct.byToken.set(Number(index), words[0]);
+    return allowedExpectedWords(direct.byToken);
+  }
+  const events = manual ? manualSwearEvents(manual) : [];
+  if (manual && tokens.length && !Object.keys(configured).length &&
+      !events.contextTokens.some(token => token.label)) return null;
+  return allowedExpectedWords(align(tokens, events, configured).expected);
 }
 
 function findAudio(audioDir, fixture) {
@@ -551,22 +560,18 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
       manualCensoredCount
     };
   }
-  const manualEvents = manual ? manualSwearEvents(manual) : null;
-  const hasConfiguredLabels = Object.keys(fixture.expectedByToken || {}).length > 0;
-  if (tokens.length && manualEvents && !hasConfiguredLabels
-    && !manualEvents.contextTokens.some((token) => token.label)) {
+  const expectedByToken = referenceLabels(fixture, body, tokens, manual);
+  if (!expectedByToken) {
     return {
       name: fixture.name,
       skipped: true,
-      reason: "manual captions contain no ground-truth words",
+      reason: fixture.pairClass === "synthetic" ? "synthetic pair does not share a timeline and text" :
+        "manual captions contain no ground-truth words",
       audio,
       tokenCount: tokens.length,
       manualCensoredCount
     };
   }
-  const expectedByToken = manualEvents
-    ? allowedExpectedWords(align(tokens, manualEvents, fixture.expectedByToken).expected)
-    : new Map();
   const selectedTokens = args.limit > 0 ? tokens.slice(0, args.limit) : tokens;
   const timelineIndex = new Map(timedData.timeline.map((event, index) => [event.eventIndex, index]));
   const textPredictions = new Map();
@@ -602,7 +607,7 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
 
   for (const token of selectedTokens) {
     const reviewContext = reviewContextForToken(timedData.timeline, token, args.contextEvents, timelineIndex);
-    const candidateWords = args.mode === "rules-only" ? token.deterministicCandidates : [];
+    const candidateWords = token.deterministicCandidates;
     const anyCandidate = args.rulesScoring === "any-candidate";
     const expected = expectedByToken.has(token.tokenIndex) ? [expectedByToken.get(token.tokenIndex)] : [];
     const textPred = textPredictions.get(token.tokenIndex) || null;
@@ -843,7 +848,7 @@ function decisionFingerprint() {
     fs.readFileSync(path.join(root, "src", "whisper-local.js"), "utf8"),
     fs.readFileSync(path.join(root, "src", "timedtext.js"), "utf8"),
     fs.readFileSync(path.join(__dirname, "evaluation-alignment.js"), "utf8"),
-    allowedExpectedWords,
+    allowedExpectedWords, directSlotLabels, referenceLabels,
     contextWordForToken, shouldTranscribeToken, windowedAudioDecisions,
     evaluateFixture, isCorrect, classifyResult
   ].map((value) => String(value)).join("\n"));
@@ -938,8 +943,8 @@ function changedRuleTemplates(previous, current) {
 function creatorMacro(fixtures) {
   const buckets = new Map();
   fixtures.forEach((fixture) => {
-    const key = fixture.creatorId || fixture.creator;
-    if (!key || key === "unknown") return; // Unknown provenance must not masquerade as a creator.
+    const key = creatorKey(fixture);
+    if (!key) return;
     const bucket = buckets.get(key) || {
       fixtureCount: 0, scoredCount: 0, attemptedCount: 0, correctCount: 0
     };
@@ -1030,6 +1035,8 @@ function summarize(fixtures) {
   });
   const ruleMetrics = {};
   fixtures.forEach((fixture) => {
+    if (fixture.evidenceEligible === false) return;
+    const creator = creatorKey(fixture);
     (fixture.results || []).forEach((result) => {
       if (!result.ruleId || !result.expected.length) return;
       const deterministicOutcome = !result.candidateScoring &&
@@ -1057,9 +1064,9 @@ function summarize(fixtures) {
       };
       bucket.matchedCount += 1;
       bucket.candidateCount = Math.max(bucket.candidateCount, (result.candidates || []).length);
-      if (fixture.creator && fixture.creator !== "unknown") {
-        bucket.creators.add(fixture.creator);
-        pairBucket.creators.add(fixture.creator);
+      if (creator) {
+        bucket.creators.add(creator);
+        pairBucket.creators.add(creator);
       }
       if (candidateCorrect) {
         bucket.candidateCorrectCount += 1;
@@ -1072,9 +1079,9 @@ function summarize(fixtures) {
         if (deterministicOutcome) {
           bucket.deterministicAttemptedCount += 1;
           pairBucket.deterministicAttemptedCount += 1;
-          if (fixture.creator && fixture.creator !== "unknown") {
-            bucket.deterministicCreators.add(fixture.creator);
-            pairBucket.deterministicCreators.add(fixture.creator);
+          if (creator) {
+            bucket.deterministicCreators.add(creator);
+            pairBucket.deterministicCreators.add(creator);
           }
         }
       }
@@ -1101,7 +1108,7 @@ function summarize(fixtures) {
     bucket.deterministicCreatorCount = bucket.deterministicCreators.size;
     delete bucket.creators;
     delete bucket.deterministicCreators;
-    Object.values(bucket.pairClasses).forEach((pairBucket) => {
+    Object.entries(bucket.pairClasses).forEach(([pairClass, pairBucket]) => {
       pairBucket.precision = pairBucket.attemptedCount
         ? pairBucket.correctCount / pairBucket.attemptedCount : 0;
       pairBucket.deterministicPrecision = pairBucket.deterministicAttemptedCount
@@ -1113,6 +1120,7 @@ function summarize(fixtures) {
       delete pairBucket.creators;
       delete pairBucket.deterministicCreators;
       pairBucket.qualityGate = ruleQualityGate({
+        pairClass,
         template: bucket.template,
         matchedCount: pairBucket.matchedCount,
         candidateCount: bucket.candidateCount,
@@ -1188,6 +1196,7 @@ async function main(argv = process.argv.slice(2)) {
     const creator = record.creator || fixture.creator || "";
     const creatorId = record.creatorId || fixture.creatorId || "";
     return { ...fixture, pairClass: record.pairClass || "unknown",
+      evidenceEligible: record.evidenceEligible !== false,
       creator, creatorId,
       creatorSplit: creatorSplitForRecord({ ...record, creator, creatorId }, creatorManifest) };
   };
@@ -1343,7 +1352,8 @@ async function main(argv = process.argv.slice(2)) {
     const transcriptResults = transcriptCacheResults(cachedByFixture.get(fixture.name),
       currentFixtureFingerprint, currentAudioFingerprint);
     if (cached && cached.results) {
-      const sameContent = cached.contentFingerprint && cached.contentFingerprint === currentFixtureFingerprint &&
+      const sameContent = cached.pairClass === fixture.pairClass &&
+        cached.contentFingerprint && cached.contentFingerprint === currentFixtureFingerprint &&
         (args.mode === "rules-only" || (currentAudioFingerprint && cached.audioFingerprint === currentAudioFingerprint));
       if (sameContent) reusableResults = new Map(cached.results.map((result) => [result.tokenIndex, result]));
       if (sameContent && rulesUnchanged &&
@@ -1361,6 +1371,7 @@ async function main(argv = process.argv.slice(2)) {
       reusedCount += 1;
       reusedSlotCount += cached.results.length;
       fixtures.push({ ...cached, pairClass: fixture.pairClass, creator: fixture.creator,
+        evidenceEligible: fixture.evidenceEligible,
         creatorId: fixture.creatorId, creatorSplit: fixture.creatorSplit, rulesFingerprint: fingerprint,
         reusedSlotCount: cached.results.length });
     } else {
@@ -1374,6 +1385,7 @@ async function main(argv = process.argv.slice(2)) {
       evaluated.audioFingerprint = currentAudioFingerprint &&
         audioFingerprint(args.audioDir, fixture) === currentAudioFingerprint ? currentAudioFingerprint : "";
       evaluated.pairClass = fixture.pairClass;
+      evaluated.evidenceEligible = fixture.evidenceEligible;
       evaluated.creator = fixture.creator;
       evaluated.creatorId = fixture.creatorId;
       evaluated.creatorSplit = fixture.creatorSplit;
@@ -1456,6 +1468,7 @@ module.exports = {
   shouldTranscribeToken,
   contextWordForToken,
   allowedExpectedWords,
+  referenceLabels,
   findAudio,
   audioSection,
   pcmSlice,

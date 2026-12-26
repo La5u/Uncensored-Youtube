@@ -164,31 +164,38 @@ function emptyGroup() {
 }
 
 function directSlotLabels(auto, manual) {
-  if ((auto.events || []).length !== (manual.events || []).length ||
-      !(auto.events || []).every((event, index) => (
+  if (!Array.isArray(auto.events) || !Array.isArray(manual.events) ||
+      auto.events.length !== manual.events.length ||
+      !auto.events.every((event, index) => (
+        event && manual.events[index] &&
         event.tStartMs === manual.events[index].tStartMs &&
         event.dDurationMs === manual.events[index].dDurationMs
       ))) return null;
-  const labels = [];
+  const byToken = new Map();
   const unknown = {};
   let slotCount = 0;
   for (let index = 0; index < auto.events.length; index += 1) {
-    const parts = eventText(auto.events[index]).split(/\[\s*__\s*\]/u);
-    if (parts.length === 1) continue;
-    slotCount += parts.length - 1;
+    const text = eventText(auto.events[index]);
+    const reference = eventText(manual.events[index]);
+    const parts = text.split(/\[\s*__\s*\]/u);
+    if (parts.length === 1) {
+      if (text !== reference) return null;
+      continue;
+    }
     const source = parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(.*?)");
-    const match = new RegExp(`^${source}$`, "su").exec(eventText(manual.events[index]));
+    const match = new RegExp(`^${source}$`, "su").exec(reference);
     if (!match) return null;
     match.slice(1).forEach((value) => {
       const words = groundTruthWords(value);
-      if (words.length === 1) labels.push(normalizeCompoundLabel(words[0], eventText(auto.events[index])));
+      if (words.length === 1) byToken.set(slotCount, normalizeCompoundLabel(words[0], text));
       else {
         const text = value.toLowerCase().replace(/\s+/gu, " ").trim() || "(empty)";
         unknown[text] = (unknown[text] || 0) + 1;
       }
+      slotCount += 1;
     });
   }
-  return { labels, slotCount, unknown };
+  return { labels: [...byToken.values()], byToken, slotCount, unknown };
 }
 
 function auditCaptionCorpus({

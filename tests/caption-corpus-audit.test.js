@@ -20,6 +20,7 @@ assert.deepStrictEqual(directSlotLabels({ events: [{
   tStartMs: 1, dDurationMs: 2, segs: [{ utf8: "a bitchy tail" }]
 }] }), {
   labels: ["bitchy"],
+  byToken: new Map([[0, "bitchy"]]),
   slotCount: 1,
   unknown: {}
 });
@@ -29,9 +30,16 @@ assert.deepStrictEqual(directSlotLabels({ events: [{
   tStartMs: 1, dDurationMs: 2, segs: [{ utf8: "chicken shit cowards" }]
 }] }), {
   labels: ["shit"],
+  byToken: new Map([[0, "shit"]]),
   slotCount: 1,
   unknown: {}
 });
+const caption = (utf8, tStartMs = 0) => ({ events: [{ tStartMs, segs: [{ utf8 }] }] });
+const sparse = directSlotLabels(caption("say [__] then [__]"), caption("say nothing then shit"));
+assert.deepStrictEqual(sparse.byToken, new Map([[1, "shit"]]));
+assert.strictEqual(sparse.slotCount, 2);
+assert.strictEqual(directSlotLabels(caption("[__]"), caption("shit", 100)), null);
+assert.strictEqual(directSlotLabels(caption("word"), caption("different")), null);
 assert.strictEqual(reportEvidenceStatus({ queueComplete: true, channels: [{ queueComplete: false }] }), "incomplete");
 assert.strictEqual(reportEvidenceStatus({ queueComplete: false }), "incomplete");
 assert.strictEqual(reportEvidenceStatus({ channels: [{ queueComplete: true }] }), "complete");

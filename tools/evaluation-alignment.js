@@ -360,6 +360,8 @@ function normalizeCompoundLabel(word, context) {
 }
 
 function align(tokens, manualEvents, expectedByToken) {
+  // Sibling predictions can vary by mode. A reference label must not.
+  tokens = tokens.map(token => token.rawContext ? { ...token, context: token.rawContext } : token);
   const manualTokens = manualEvents.contextTokens || [];
   const occurrences = manualEvents.flatMap((event) => event.words.map((word, index) => ({
     ...event,
