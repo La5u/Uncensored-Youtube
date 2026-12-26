@@ -160,6 +160,13 @@ try {
   assert.strictEqual(syntheticRule.recommendationPairClass, "synthetic");
   assert.strictEqual(syntheticRule.evidenceSufficient, true);
   assert.strictEqual(syntheticRule.precisionFirstEvidenceSufficient, false);
+  const mismatchedTimeline = payload("some fuck going on");
+  mismatchedTimeline.events[0].tStartMs = 10;
+  fs.writeFileSync(path.join(syntheticFixtures, "synA0000001_manual.en.json3"), JSON.stringify(mismatchedTimeline));
+  const mismatchedRows = localRows(syntheticFixtures, new Map([
+    ["synA0000001", { pairClass: "synthetic" }]
+  ]), new Set(["synthetic"]));
+  assert.deepStrictEqual(mismatchedRows[0].expected, []);
   assert.strictEqual(syntheticRule.recommendation, "candidate");
 
   const result = auditCurrentRules({

@@ -12,7 +12,7 @@ const compiler = require("../src/rules-compiler");
 const timedText = require("../src/timedtext");
 const whisper = require("../src/whisper-local");
 const evaluator = require("./evaluate-whisper-only");
-const { buildProvenanceIndex, defaultReports, fixturePairs } = require("./audit-caption-corpus");
+const { buildProvenanceIndex, defaultReports, directSlotLabels, fixturePairs } = require("./audit-caption-corpus");
 const { align, eventText, manualSwearEvents } = require("./evaluation-alignment");
 const {
   censoredSlotCount: censoredCount, labeledExpected: expectedArray,
@@ -165,7 +165,10 @@ function localRows(fixturesDir, provenance, pairClasses) {
       ...token,
       context: originalContexts.get(token.tokenIndex)?.context || token.context
     }));
-    const expected = align(tokens, manualSwearEvents(manual, true)).expected;
+    // Keep an invalid synthetic pair unlabeled. Fuzzy alignment is for other tiers.
+    const expected = pairClass === "synthetic"
+      ? directSlotLabels(JSON.parse(body), manual)?.byToken || new Map()
+      : align(tokens, manualSwearEvents(manual, true)).expected;
     tokens.forEach((token) => {
       const original = originalContexts.get(token.tokenIndex);
       rows.push({
@@ -372,9 +375,7 @@ function finishEvidence(stat, bucket, baseline) {
     matchedCount: evidence.scoredRows,
     candidateCount: stat.candidates.length || 1,
     creatorCount: evidence.creatorCount,
-    precision: evidence.precision,
-    // Older evaluators read this slot for multi-answer rules. Gate only the observed choice.
-    candidatePrecision: evidence.precision
+    precision: evidence.precision
   });
   evidence.without = finishDeletion(evidence.without, baseline, evidence.attempts, evidence.correct);
   return evidence;
