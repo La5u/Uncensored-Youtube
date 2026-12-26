@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawnSync } = require('node:child_process');
+const { decodeSlice } = require('./audio-coverage');
 const { audioSection } = require('./evaluate-whisper-only');
 
 const REPORT = path.resolve('corpus/generated/dense-audio-v2-whisper-triage-current.json');
@@ -93,11 +93,7 @@ function atomicSave(file, data) {
 }
 
 function getWav(audio, timeSeconds) {
-  const start = Math.max(0, timeSeconds - 5);
-  const { file, offset } = audioSection(audio, start, 10);
-  const proc = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-ss', String(start - offset), '-i', file, '-t', '10', '-ac', '1', '-ar', '16000', '-f', 'wav', 'pipe:1'], { maxBuffer: 16 * 1024 * 1024 });
-  if (proc.status !== 0 || !proc.stdout?.length) throw new Error('audio conversion failed');
-  return proc.stdout;
+  return decodeSlice(audioSection(audio, timeSeconds - 5, 10), 'wav');
 }
 
 function extractWords(data) {
@@ -174,4 +170,4 @@ if (require.main === module) {
     .catch(error => { console.error(error.message); process.exitCode = 1; });
 }
 
-module.exports = { selectItems, run, requestTranscript, extractWords, ENDPOINT, MAX_REQUESTS };
+module.exports = { selectItems, run, requestTranscript, extractWords, getWav, ENDPOINT, MAX_REQUESTS };

@@ -1,7 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { spawnSync } = require("child_process");
+const { audioFiles, audioId, sourceDuration, coveredSlice, decodeSlice } = require("./audio-coverage");
 const rules = require("../src/rules");
 const ruleData = require("../src/rules-data");
 const timedText = require("../src/timedtext");
@@ -365,38 +365,26 @@ function allowedExpectedWords(expectedByToken) {
 function findAudio(audioDir, fixture) {
   const dir = resolvePath(audioDir);
   const id = fixture.videoId || fixture.name;
-
-  if (!fs.existsSync(dir)) {
-    return "";
-  }
-
-  const file = fs.readdirSync(dir).find((name) => (
-    (name.startsWith(`${id}.`) || name.startsWith(`${id}_(`))
-    && /\.(webm|m4a|opus|mp3|wav)$/i.test(name)
-  ));
-
-  return file ? path.join(dir, file) : "";
+  if (!fs.existsSync(dir)) return "";
+  const files = audioFiles(dir, id, { legacy: true });
+  return files.find((file) => path.parse(file).name === id) || files.find((file) => audioId(file) === id) || files[0] || "";
 }
 
-// Windowed downloads (fetch-heldout-audio.js) store `<id>.s<start>-<end>.<ext>` sections whose
-// timestamps keep the original timeline; seek relative to each section's true start_time.
+// Keep a real path in reports, but resolve coverage separately for every window.
 function audioSection(audioPath, startSeconds, durationSeconds) {
-  const match = path.basename(audioPath).match(/^(.+)\.s\d+-\d+\.\w+$/);
   const dir = path.dirname(audioPath);
-  const { audioFiles, sourceDuration, covers, probeAudio } = require("./audio-coverage");
-  if (!match) {
-    const id = path.basename(audioPath).replace(/\.[^.]+$/, "").split("_(")[0];
-    if (covers(audioPath, Math.max(0, startSeconds), startSeconds + durationSeconds, sourceDuration(dir, id))) {
-      return { file: audioPath, offset: probeAudio(audioPath).offset };
-    }
-    throw coverageError(`No audio coverage for ${startSeconds}s+${durationSeconds}s of ${id}`);
+  const id = audioId(audioPath);
+  const duration = sourceDuration(dir, id);
+  const slice = (file) => coveredSlice(file, startSeconds, durationSeconds, duration);
+  // Prefer an explicitly supplied section when it covers the window.
+  const preferred = slice(audioPath);
+  if (preferred) return preferred;
+  for (const file of audioFiles(dir, id, { legacy: true })) {
+    if (file === audioPath) continue;
+    const match = slice(file);
+    if (match) return match;
   }
-  const duration = sourceDuration(dir, match[1]);
-  const file = audioFiles(dir, match[1]).find((candidate) =>
-    /\.s\d+-\d+\.[^.]+$/.test(candidate) &&
-    covers(candidate, Math.max(0, startSeconds), startSeconds + durationSeconds, duration));
-  if (file) return { file, offset: probeAudio(file).offset };
-  throw coverageError(`No audio section covers ${startSeconds}s+${durationSeconds}s of ${match[1]}`);
+  throw coverageError(`No audio coverage for ${startSeconds}s+${durationSeconds}s of ${id}`);
 }
 
 function coverageError(message) {
@@ -404,40 +392,8 @@ function coverageError(message) {
 }
 
 function pcmSlice(audioPath, startSeconds, durationSeconds) {
-  const { file, offset } = audioSection(audioPath, startSeconds, durationSeconds);
-  startSeconds -= offset;
-  audioPath = file;
-  const result = spawnSync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-ss",
-    String(Math.max(0, startSeconds)),
-    "-t",
-    String(durationSeconds),
-    "-i",
-    audioPath,
-    "-ac",
-    "1",
-    "-ar",
-    "16000",
-    "-f",
-    "f32le",
-    "pipe:1"
-  ], {
-    encoding: "buffer",
-    maxBuffer: 8 * 1024 * 1024
-  });
-
-  if (result.status !== 0) {
-    throw new Error(result.stderr.toString() || `ffmpeg exited with ${result.status}`);
-  }
-
-  return new Float32Array(
-    result.stdout.buffer,
-    result.stdout.byteOffset,
-    Math.floor(result.stdout.byteLength / Float32Array.BYTES_PER_ELEMENT)
-  ).slice();
+  const pcm = decodeSlice(audioSection(audioPath, startSeconds, durationSeconds), "f32le");
+  return new Float32Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / Float32Array.BYTES_PER_ELEMENT).slice();
 }
 
 async function importTransformers() {
@@ -812,11 +768,10 @@ function fixtureFingerprint(fixturesPath, fixture, censoredBody) {
 function audioFingerprint(audioDir, fixture) {
   const dir = resolvePath(audioDir), id = fixture.videoId || fixture.name;
   try {
-    const names = fs.readdirSync(dir).filter((name) =>
-      ((name.startsWith(`${id}.`) || name.startsWith(`${id}_(`)) && /\.(webm|m4a|opus|mp3|wav)$/i.test(name)) ||
-      name === `${id}.source.json`).sort();
-    if (!names.some((name) => /\.(webm|m4a|opus|mp3|wav)$/i.test(name))) return "";
-    return fingerprintFiles(dir, names);
+    const names = audioFiles(dir, id, { legacy: true }).map((file) => path.basename(file));
+    if (!names.length) return "";
+    if (fs.existsSync(path.join(dir, `${id}.source.json`))) names.push(`${id}.source.json`);
+    return fingerprintFiles(dir, names.sort());
   } catch (_) { return ""; }
 }
 
