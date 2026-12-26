@@ -90,10 +90,15 @@ node tools/evaluate-whisper-only.js --mode rules+whisper \
   --transcripts corpus/generated/whisper-only-report.json
 ```
 
-`--transcripts` reuses cached audio decisions from a complete Whisper report; it and audio-mode
-`--reuse` require the same audio window, scorer, audio-processing code and per-fixture SHA-256
-audio identity, so replaced or added audio invalidates reuse. Rules-only reuse is caption/rules
-based. Audio files must pass timestamp/decode coverage validation.
+`--transcripts` replays whole windows from a complete Whisper report. The evaluator groups the
+current selection first. Changing `--limit` rescores any window whose bounds or ordered slot
+inputs (including timed prefixes and next words) changed. A missing decision also rescores its
+entire window. Matching windows need no audio decoding or Whisper inference.
+
+Both `--transcripts` and audio-mode `--reuse` check the window settings, scorer, audio-processing
+code, captions and per-fixture SHA-256 audio identity. Regenerate reports with an incompatible
+generation fingerprint. Rules-only reuse is caption/rules based. Audio files must pass
+timestamp/decode coverage validation.
 
 The extension and the evaluator both run the shipped acoustic head (`--acousticHead`, default
 `src/models/acoustic-head-cnn.bin`, part of the transcript fingerprint; `none` turns it off). A

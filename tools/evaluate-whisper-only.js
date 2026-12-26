@@ -503,7 +503,22 @@ function classifyResult(result) {
 // slot's prefix is the caption heard since the window start (see scoreSlots).
 const WINDOW_SECONDS = 30;
 
-async function windowedAudioDecisions(args, audio, tokens, getTranscriber, textPredictions = null) {
+function cachedAudioDecision(result, token, fingerprint) {
+  const validScore = (score) => score === null || Number.isFinite(score);
+  if (result?.audioWindowFingerprint !== fingerprint ||
+      result.timeSeconds !== token.timeSeconds || result.nextWord !== token.nextWord ||
+      typeof result.audioWord !== "string" || !result.audioEvidence ||
+      typeof result.audioEvidence !== "string" || !validScore(result.audioScore)) return null;
+  const cached = { word: result.audioWord, evidence: result.audioEvidence, score: result.audioScore };
+  if (result.audioDecoderWord !== undefined || result.audioDecoderScore !== undefined) {
+    if (typeof result.audioDecoderWord !== "string" || !validScore(result.audioDecoderScore)) return null;
+    cached.decoderWord = result.audioDecoderWord;
+    cached.decoderScore = result.audioDecoderScore;
+  }
+  return cached;
+}
+
+async function windowedAudioDecisions(args, audio, tokens, getTranscriber, textPredictions, cachedResults) {
   const decisions = new Map();
   const ordered = [...tokens].sort((left, right) => left.timeSeconds - right.timeSeconds);
   const useTextProbs = args.mode === "rules-first" && Boolean(args.acousticHeadModel) && Boolean(textPredictions);
@@ -514,10 +529,8 @@ async function windowedAudioDecisions(args, audio, tokens, getTranscriber, textP
       group.push(ordered[index]);
       index += 1;
     }
-    const { transformers, asr } = await getTranscriber();
     const end = group[group.length - 1].timeSeconds + args.after;
-    const pcm = pcmSlice(audio, start + args.shift, end - start);
-    const scored = await decision.scoreSlots(transformers, asr, pcm, rules.ALLOWED_WORDS, group.map((token) => {
+    const slots = group.map((token) => {
       const textPred = useTextProbs ? textPredictions.get(token.tokenIndex) : null;
       return {
         tokenIndex: token.tokenIndex,
@@ -526,8 +539,20 @@ async function windowedAudioDecisions(args, audio, tokens, getTranscriber, textP
         time: token.timeSeconds - start,
         textProbs: textPred && textPred.probs ? Array.from(textPred.probs) : undefined
       };
-    }), { acousticHead: args.acousticHeadModel });
-    group.forEach((token, slot) => decisions.set(token.tokenIndex, scored[slot]));
+    });
+    // The encoder sees the entire slice and later prefixes depend on earlier decoder choices.
+    // Hash the ordered scorer inputs, including timed references to earlier blanks.
+    const fingerprint = crypto.createHash("sha256")
+      .update(JSON.stringify({ start, end, shift: args.shift, slots })).digest("hex");
+    let scored = cachedResults && group.map((token) =>
+      cachedAudioDecision(cachedResults.get(token.tokenIndex), token, fingerprint));
+    if (!scored || !scored.every(Boolean)) {
+      const { transformers, asr } = await getTranscriber();
+      const pcm = pcmSlice(audio, start + args.shift, end - start);
+      scored = await decision.scoreSlots(transformers, asr, pcm, rules.ALLOWED_WORDS, slots,
+        { acousticHead: args.acousticHeadModel });
+    }
+    group.forEach((token, slot) => decisions.set(token.tokenIndex, { ...scored[slot], fingerprint }));
   }
   return decisions;
 }
@@ -604,9 +629,10 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
   }
   let audioDecisions;
   try {
-    audioDecisions = await windowedAudioDecisions(args, audio, selectedTokens.filter((token) =>
-      shouldTranscribeToken(token, args.mode, textPredictions.get(token.tokenIndex)) &&
-      !(cachedResults && cachedResults.get(token.tokenIndex))), getTranscriber, textPredictions);
+    const audioTokens = selectedTokens.filter((token) =>
+      shouldTranscribeToken(token, args.mode, textPredictions.get(token.tokenIndex)));
+    audioDecisions = await windowedAudioDecisions(args, audio, audioTokens, getTranscriber,
+      textPredictions, cachedResults);
   } catch (error) {
     if (error.code !== "NO_AUDIO_COVERAGE") throw error;
     if (args.creatorSplit === "test") {
@@ -657,16 +683,7 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
         ? { word: rules.formatWordCase(pick.word, token.context), evidence: pick.evidence }
         : { word: "", evidence: "none" };
     } else if (transcribe) {
-      const cached = cachedResults && cachedResults.get(token.tokenIndex);
-      if (cached) {
-        audioDecision = { word: cached.audioWord || "", evidence: cached.audioEvidence, score: cached.audioScore };
-        if (cached.audioDecoderWord !== undefined) {
-          audioDecision.decoderWord = cached.audioDecoderWord;
-          audioDecision.decoderScore = cached.audioDecoderScore;
-        }
-      } else {
-        audioDecision = audioDecisions.get(token.tokenIndex);
-      }
+      audioDecision = audioDecisions.get(token.tokenIndex);
       chosen = hybridRuleWord
         ? decision.arbitrateHybridResolution(hybridRuleWord, audioDecision, hybridRuleSource) || {}
         : audioDecision;
@@ -696,6 +713,7 @@ async function evaluateFixture(args, fixture, getTranscriber, cachedResults, reu
     };
     if (audioDecision) {
       const switchedWord = audioDecision.decoderWord !== undefined;
+      result.audioWindowFingerprint = audioDecision.fingerprint;
       result.audioWord = audioDecision.word;
       result.audioEvidence = audioDecision.evidence;
       result.audioScore = switchedWord ? null : audioDecision.score ?? null;
@@ -819,10 +837,18 @@ function fingerprintFiles(dir, names) {
 }
 
 function transcriptCacheResults(fixture, currentFingerprint, currentAudioFingerprint) {
-  return fixture && currentFingerprint && fixture.contentFingerprint === currentFingerprint &&
-    currentAudioFingerprint && fixture.audioFingerprint === currentAudioFingerprint
-    ? new Map((fixture.results || []).map((result) => [result.tokenIndex, result]))
-    : null;
+  if (!currentFingerprint || fixture?.contentFingerprint !== currentFingerprint ||
+      !currentAudioFingerprint || fixture.audioFingerprint !== currentAudioFingerprint ||
+      !Array.isArray(fixture.results)) return null;
+  const results = new Map();
+  // Reports store rows in caption order, even when scoring in timestamp order.
+  let previous = -1;
+  for (const result of fixture.results) {
+    if (!Number.isInteger(result?.tokenIndex) || result.tokenIndex <= previous) return null;
+    results.set(result.tokenIndex, result);
+    previous = result.tokenIndex;
+  }
+  return results;
 }
 
 function joinedCaptionText(body) {
@@ -906,6 +932,8 @@ function transcriptGenerationFingerprint(model = "", head = "") {
     createTranscriber,
     evaluateFixture,
     shouldTranscribeToken,
+    transcriptCacheResults,
+    cachedAudioDecision,
     windowedAudioDecisions,
     WINDOW_SECONDS,
     String(rules.CENSORED_TOKEN_REGEX),

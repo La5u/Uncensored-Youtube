@@ -379,6 +379,11 @@ const transcriptCache = { fixtures: [{ ...cacheFixture, contentFingerprint: cach
   audioFingerprint: cachedAudioFingerprint, results: [{ tokenIndex: 0, transcript: "cached" }] }] };
 assert.strictEqual(evaluator.transcriptCacheResults(transcriptCache.fixtures[0], cachedFixtureFingerprint, cachedAudioFingerprint)
   .get(0).transcript, "cached");
+for (const indices of [[0, 0], [1, 0]]) {
+  const results = indices.map(tokenIndex => ({ tokenIndex }));
+  assert.strictEqual(evaluator.transcriptCacheResults({ ...transcriptCache.fixtures[0], results },
+    cachedFixtureFingerprint, cachedAudioFingerprint), null, "reject duplicate or reordered transcript rows");
+}
 assert.strictEqual(evaluator.transcriptCacheResults(transcriptCache.fixtures[0], cachedFixtureFingerprint), null,
   "missing audio identity must fail closed");
 assert.strictEqual(evaluator.transcriptCacheResults({ contentFingerprint: cachedFixtureFingerprint, results: [] },
@@ -609,38 +614,117 @@ const multiTokenSummary = evaluator.summarize([
 assert.strictEqual(multiTokenSummary.candidateCount, 1);
 assert.strictEqual(multiTokenSummary.qualityGate.minimumSupport, 4);
 
-async function checkTranscriptReplay() {
+test("Strict transcript replay matches fresh scoring across limits and partial windows", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uncensored-replay-"));
   try {
-    const fixture = { name: "replay", censored: "replay.json3" };
+    const fixture = { name: "replay", censored: "replay.json3", uncensored: "manual.json3",
+      expectedByToken: { 0: ["fuck"], 1: ["shit"], 2: ["fuck"], 3: ["shit"], 4: ["fuck"] } };
     const manifest = path.join(dir, "manifest.json");
     const provenance = path.join(dir, "provenance.json");
     const cache = path.join(dir, "cache.json");
+    const output = path.join(dir, "out.json");
+    const model = path.join(dir, "model");
+    fs.mkdirSync(path.join(model, "onnx"), { recursive: true });
     fs.writeFileSync(manifest, JSON.stringify([fixture]));
     fs.writeFileSync(provenance, JSON.stringify({ provenance: [] }));
     fs.writeFileSync(path.join(dir, "replay.webm"), "cache media identity");
-    fs.writeFileSync(path.join(dir, fixture.censored), JSON.stringify({ events: [
-      { tStartMs: 1000, segs: [{ utf8: "This [__] is weird. Oh [__] now." }] }
-    ] }));
+    fs.writeFileSync(path.join(dir, fixture.uncensored), JSON.stringify({ events: [] }));
+    const captions = path.join(dir, fixture.censored);
+    const body = JSON.stringify({ events: [
+      { tStartMs: 1000, segs: [{ tOffsetMs: 0, utf8: "This [__] is weird. Oh [__] now." }] },
+      { tStartMs: 40000, segs: [{ tOffsetMs: 0, utf8: "Earlier [__] here." }] },
+      { tStartMs: 46000, segs: [{ tOffsetMs: 0, utf8: "Later [__] there." }] },
+      { tStartMs: 71000, segs: [{ tOffsetMs: 0, utf8: "Last [__] now." }] }
+    ] });
+    fs.writeFileSync(captions, body);
+    // Exercise main and the on-disk report format without a decoder or valid media.
+    const load = require("module").createRequire(evaluatorPath);
+    const windows = [];
+    let offline = false;
+    function scoreSlots(transformers, asr, pcm, candidates, slots) {
+      windows.push(structuredClone({ ...pcm, slots }));
+      return slots.map(({ tokenIndex, prefix }) => {
+        if (tokenIndex === 0) return { word: "fuck", evidence: "acoustic-fusion", decoderWord: "shit", score: -1.5 };
+        if (tokenIndex === 1) return { word: "shit", evidence: "acoustic-head", decoderWord: "" };
+        return { word: prefix.some(piece => piece.tokenIndex === 2) ? "shit" : "fuck",
+          evidence: "candidate-score", score: -pcm.duration };
+      });
+    }
+    const env = { __dirname: path.dirname(evaluatorPath), Buffer, module: { exports: {} }, require(id) {
+      return id === "../src/whisper-local" ? { ...load(id), scoreSlots } : load(id);
+    } };
+    require("vm").runInNewContext(evaluatorSource, env);
+    env.createTranscriber = async () => {
+      assert.ok(!offline, "complete replay must not load Whisper");
+      return {};
+    };
+    env.pcmSlice = (audio, start, duration) => {
+      assert.ok(!offline, "complete replay must not decode media");
+      return { start, duration };
+    };
+    async function run({ limit = 0, mode = "whisper-only", transcripts } = {}) {
+      windows.length = 0;
+      if (transcripts) fs.writeFileSync(cache, JSON.stringify(transcripts));
+      await env.module.exports.main(["--fixtures", dir, "--audioDir", dir, "--manifest", manifest,
+        "--provenanceReports", provenance, "--model", model, "--acousticHead", "none",
+        "--rulesScoring", "strict", "--mode", mode, "--limit", String(limit), "--output", output,
+        ...(transcripts ? ["--transcripts", cache] : [])]);
+      return JSON.parse(fs.readFileSync(output, "utf8"));
+    }
+
+    const sample = await run({ limit: 3 });
+    const truncated = windows[1];
+    const fresh = await run();
+    const canonical = windows.slice();
+    assert.deepStrictEqual(canonical.map(w => w.slots.map(s => s.tokenIndex)), [[0, 1], [2, 3], [4]]);
+    assert.ok(canonical[1].slots[1].prefix.some(piece => piece.tokenIndex === 2));
+    assert.strictEqual(fresh.summary.correctCount, 5);
+    assert.deepStrictEqual(await run({ transcripts: sample }), fresh);
+    assert.deepStrictEqual(windows, canonical.slice(1), "only the first window survived the limit change");
+    assert.deepStrictEqual(await run({ limit: 3, transcripts: fresh }), sample);
+    assert.deepStrictEqual(windows, [truncated], "a strict subset cannot reuse a longer cached window");
+    const single = await run({ limit: 1 });
+    assert.deepStrictEqual(await run({ limit: 1, transcripts: fresh }), single);
+    assert.deepStrictEqual(windows, [{ ...canonical[0], slots: canonical[0].slots.slice(0, 1) }],
+      "simultaneous blanks share bounds but changing membership still invalidates the window");
+
+    // Isolate the window check by keeping the outer fixture fingerprint valid.
+    fs.writeFileSync(captions, body.replace("Earlier", "Other"));
+    const changedPrefix = await run();
+    fs.writeFileSync(captions, body);
+    changedPrefix.fixtures[0].contentFingerprint = fresh.fixtures[0].contentFingerprint;
+    assert.deepStrictEqual(await run({ transcripts: changedPrefix }), fresh);
+    assert.deepStrictEqual(windows, [canonical[1]], "the timed prefix is part of window identity");
+
+    for (const damage of [
+      rows => rows.splice(2, 1),
+      rows => delete rows[2].audioWindowFingerprint,
+      rows => delete rows[3].audioEvidence,
+      rows => { rows[2].nextWord = "changed"; },
+      rows => { rows[3].audioWindowFingerprint = rows[0].audioWindowFingerprint; }
+    ]) {
+      const partial = structuredClone(fresh);
+      damage(partial.fixtures[0].results);
+      assert.deepStrictEqual(await run({ transcripts: partial }), fresh);
+      assert.deepStrictEqual(windows, [canonical[1]], String(damage));
+    }
+    const hybrid = await run({ mode: "rules+whisper" });
+    offline = true;
+    const report = await run({ mode: "rules+whisper", transcripts: fresh });
+    assert.deepStrictEqual(report, hybrid);
+    assert.deepStrictEqual(await run({ transcripts: report }), fresh);
     const decisions = [
       { tokenIndex: 0, audioWord: "fuck", audioEvidence: "acoustic-fusion", audioScore: null,
         audioDecoderWord: "shit", audioDecoderScore: -1.5 },
       { tokenIndex: 1, audioWord: "shit", audioEvidence: "acoustic-head", audioScore: null,
         audioDecoderWord: "", audioDecoderScore: null }
     ];
-    fs.writeFileSync(cache, JSON.stringify({ ...completeTranscriptCache, fixtures: [{
-      ...fixture, contentFingerprint: evaluator.fixtureFingerprint(dir, fixture),
-      audioFingerprint: evaluator.audioFingerprint(dir, fixture), results: decisions
-    }] }));
-    const report = await evaluator.main(["--fixtures", dir, "--audioDir", dir, "--manifest", manifest,
-      "--allowUnscored", "true", "--provenanceReports", provenance, "--transcripts", cache,
-      "--acousticHead", "none", "--mode", "rules+whisper", "--output", path.join(dir, "out.json")]);
-    const results = report.fixtures[0].results;
+    const results = report.fixtures[0].results.slice(0, 2);
     assert.deepStrictEqual(results.map(result => result.source), ["acoustic-fusion", "acoustic-head"]);
     assert.deepStrictEqual(results.map(result => Object.fromEntries(Object.keys(decisions[0]).map(key => [key, result[key]]))),
       decisions, "replay preserves evidence and attributes the score to the decoder word");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-}
+});
 
 test("10. Rules-only evaluation ignores the transcript cache", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uncensored-rules-replay-"));
@@ -676,9 +760,4 @@ test("11. Rules-first passes pred.probs to acoustic scoring so 90% head + 90% te
   assert.ok(combined.p >= 0.95, `expected combined prob >= 0.95, got ${combined.p}`);
   assert.ok(evaluatorSource.includes("probs: pred.probs") && evaluatorSource.includes("textProbs:"),
     "evaluator must preserve pred.probs and pass textProbs to scoreSlots");
-});
-
-checkTranscriptReplay().then(() => console.log("whisper-evaluator.test.js passed")).catch(error => {
-  console.error(error);
-  process.exitCode = 1;
 });
