@@ -1,6 +1,7 @@
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
 const rules = require("../src/rules");
 const data = require("../src/rules-data");
 const compiler = require("../src/rules-compiler");
@@ -688,6 +689,90 @@ const tracedUnmatched = rules.applyDeterministicRules("qzxq [__] uvwz", { trace:
 assert.strictEqual(tracedUnmatched.trace.length, 1);
 assert.strictEqual(tracedUnmatched.trace[0].winner, null);
 assert.deepStrictEqual(tracedUnmatched.trace[0].alternatives, []);
+
+// Neither lowercased trie offsets nor raw label/blank lengths are display offsets.
+const expandedCase = rules.applyDeterministicRules("İ".repeat(45) + " 🎶 [ __ ] qzx. what the [ __ ]?", { trace: true });
+assert.deepStrictEqual(expandedCase.trace.map(({ tokenIndex, textStart, textEnd }) =>
+  [tokenIndex, textStart, textEnd]), [[0, 49, 53], [1, 68, 73]]);
+assert.strictEqual(expandedCase.replacements[0].word, "fuck?");
+const exposedBlank = rules.applyDeterministicRules("[\n[music]__] what the [__]", { trace: true });
+assert.deepStrictEqual(exposedBlank.trace.map(({ tokenIndex, textStart, textEnd }) =>
+  [tokenIndex, textStart, textEnd]), [[0, 0, 6], [1, 16, 20]]);
+assert.strictEqual(exposedBlank.replacements[0].tokenIndex, 1);
+for (const [prefix, word] of [["I’M", "FUCK"], ["I'm", "fuck"]]) {
+  const input = prefix + " I [__]".repeat(40) + " x [__] it.";
+  assert.strictEqual(rules.applyDeterministicRules(input).replacements.at(-1).word, word);
+}
+
+// Separated copies must preserve every decision and trace alternative, including
+// blocked matches, abstentions, spanning decisions and unmatched kept blanks.
+const transcript = "qzx. [music] Élan WHAT\u00a0THE [ __ ]? qzx. 3-D and [__] so. " +
+  "qzx. Holy [__] Banana. qzx. Bull [__] [__], dude. qzx. a [__] [__] Scantron. " +
+  "qzx. where the [__] Is it. qzx. foo [__] >> I. qzx. [__] this. qzx. ";
+const displayLength = rules.normalizeCensoredTokens(transcript).replace("[music]", " ")
+  .replace("[__] Scantron", "[__]. Scantron").replace("[__] >>", "[__]. >>").length;
+for (const options of [{}, { ambiguous: "first", disabledRuleTemplates: ["holy [__] *"] }]) {
+  const single = rules.applyDeterministicRules(transcript, { ...options, trace: true });
+  const copies = 4;
+  const repeatSlots = (slots) => Array.from({ length: copies }, (_, copy) => slots.map((slot) => ({
+    ...slot, tokenIndex: slot.tokenIndex + copy * 10,
+    textStart: slot.textStart + copy * displayLength, textEnd: slot.textEnd + copy * displayLength
+  }))).flat();
+  const expected = {
+    text: single.text.repeat(copies),
+    replacements: repeatSlots(single.replacements),
+    decisions: repeatSlots(single.decisions)
+  };
+  const input = transcript.repeat(copies);
+  assert.deepStrictEqual(rules.applyDeterministicRules(input, options), expected);
+  assert.deepStrictEqual(rules.applyDeterministicRules(input, { ...options, trace: true }),
+    { ...expected, trace: repeatSlots(single.trace) });
+}
+
+// Exercise the live open-ended prefix bound with a longer template in isolation.
+const longPrefix = "across the valley beyond the ridge and through the quartz";
+const extraGroup = compiler.group("exact/test", 1, compiler.patterns([longPrefix + " [fucking] …"]));
+const context = vm.createContext({
+  UncensoredRuleCompiler: compiler,
+  UncensoredRuleData: { ...data, RULE_GROUPS: {
+    ...data.RULE_GROUPS, exact: [extraGroup, ...data.RULE_GROUPS.exact]
+  } }
+});
+vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/rules.js"), "utf8"), context);
+const isolated = context.UncensoredRules;
+const spacedPrefix = longPrefix.replace(" ", "\t".repeat(80));
+const ending = " >> what the [__]?";
+assert.strictEqual(isolated.applyDeterministicRules("🪶" + spacedPrefix + " [__]" + ending).text,
+  "🪶" + spacedPrefix + " fucking >> what the fuck?");
+assert.strictEqual(isolated.applyDeterministicRules("𐐀" + spacedPrefix + " [__]" + ending).text,
+  "𐐀" + spacedPrefix + " [__]. >> what the fuck?");
+
+// Count sliced context and linear-search visits in the isolated realm. Eight
+// times as many blanks should stay well below quadratic growth in either mode.
+vm.runInContext(`
+  const slice = String.prototype.slice;
+  String.prototype.slice = function (start, end) {
+    const result = slice.call(this, start, end);
+    if (end !== undefined) sliced += result.length;
+    return result;
+  };
+  for (const method of ["find", "some"]) {
+    const search = Array.prototype[method];
+    Array.prototype[method] = function (fn, self) {
+      return search.call(this, (...args) => { visits++; return fn.apply(self, args); });
+    };
+  }
+`, context);
+for (const trace of [false, true]) {
+  const work = (copies) => {
+    context.sliced = context.visits = 0;
+    isolated.applyDeterministicRules(transcript.repeat(copies), { trace });
+    return [context.sliced, context.visits];
+  };
+  const small = work(4);
+  work(32).forEach((value, i) => assert.ok(value <= small[i] * 12,
+    `Superlinear ${i ? "search visits" : "slice volume"} (trace=${trace}): ${small[i]} -> ${value}`));
+}
 assert.deepStrictEqual(
   rules.applyDeterministicRules("watch this [__]").replacements.map((replacement) => ({
     source: replacement.source,

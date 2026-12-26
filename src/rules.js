@@ -84,6 +84,22 @@
     "(^|[^\\p{L}\\p{N}_'’])(?:" + compiler.regexAlternatives(CONTINUING_PREFIXES) + ")\\s*$",
     "iu"
   );
+  // The other suffix checks need at most "whatever the", "going to" or one blank.
+  // Spaces in a prefix match arbitrary whitespace. Count only non-space units
+  // and retain a full Unicode character for the leading boundary.
+  var PREFIX_LIMIT = CONTINUING_PREFIXES.reduce(function longestPrefix(length, prefix) {
+    return Math.max(length, prefix.length);
+  }, "whatever the".length) + 2;
+
+  function beforeTokenText(text, end) {
+    var start = end;
+    var remaining = PREFIX_LIMIT;
+    while (start && remaining) {
+      start -= 1;
+      if (!/\s/.test(text.charAt(start))) remaining -= 1;
+    }
+    return text.slice(start, end);
+  }
 
   function capitalizeWord(word) {
     return word.charAt(0).toUpperCase() + word.slice(1);
@@ -116,7 +132,7 @@
     return letters.length > 1 && letters === letters.toUpperCase();
   }
 
-  function previousWordIsUppercase(text) {
+  function previousWordIsUppercase(text, fallback) {
     var words = String(text || "").match(/[A-Za-z]+(?:['’][A-Za-z]+)*/g) || [];
     var letters;
 
@@ -124,7 +140,7 @@
       letters = (words.pop() || "").replace(/[^A-Za-z]/g, "");
     } while (letters.length === 1 && words.length);
 
-    return letters.length > 1 && letters === letters.toUpperCase();
+    return letters.length > 1 ? letters === letters.toUpperCase() : Boolean(fallback);
   }
 
   function formatWordCase(word, context) {
@@ -146,10 +162,10 @@
     return SENTENCE_END_REGEX.test(punctuation) ? punctuation : "";
   }
 
-  function formatReplacement(word, beforeToken, afterToken, matchedText) {
+  function formatReplacement(word, beforeToken, afterToken, matchedText, previousUppercase) {
     var questionPhraseBeforeToken = QUESTION_PHRASE_REGEX.test(beforeToken);
     var pronounAfterToken = PRONOUN_START_REGEX.test(afterToken);
-    var primary = (previousWordIsUppercase(beforeToken) || isUppercaseContext(matchedText))
+    var primary = (previousUppercase || isUppercaseContext(matchedText))
       ? word.toUpperCase()
       : shouldCapitalizeReplacement(beforeToken)
         ? capitalizeWord(word)
@@ -472,12 +488,26 @@
     };
   }
 
-  function tokenIndexBefore(value, endOffset) {
-    var textBeforeToken = value.slice(0, endOffset);
-    CENSORED_TOKEN_REGEX.lastIndex = 0;
-    var matches = textBeforeToken.match(CENSORED_TOKEN_REGEX);
+  function indexTokens(text) {
+    var positions = [];
+    var byStart = new Map();
+    var previousEnd = 0;
+    var uppercase = false;
+    var match;
 
-    return matches ? matches.length : 0;
+    // Use display offsets, not trie spans (lowercasing can expand Unicode).
+    // A blank separates words, but does not reset case across lone letters.
+    CENSORED_TOKEN_REGEX.lastIndex = 0;
+    while ((match = CENSORED_TOKEN_REGEX.exec(text)) !== null) {
+      uppercase = previousWordIsUppercase(text.slice(previousEnd, match.index), uppercase);
+      byStart.set(match.index, positions.length);
+      positions.push({
+        start: match.index, end: CENSORED_TOKEN_REGEX.lastIndex,
+        uppercase: uppercase, occupied: null, traced: false
+      });
+      previousEnd = CENSORED_TOKEN_REGEX.lastIndex;
+    }
+    return { positions: positions, byStart: byStart };
   }
 
   function normalizeCensoredTokens(text) {
@@ -496,44 +526,55 @@
     return CONTINUING_PREFIX_REGEX.test(beforeToken);
   }
 
-  function exactRuleContinuesAfterToken(text, tokenStart, tokenEnd, candidateData) {
-    var candidates = candidateData.rules;
+  function exactContinuationRanges(text) {
+    var candidates = candidateRuleData(text);
+    var byStart = new Map();
+    var tokens = new RegExp(CENSORED_TOKEN_REGEX);
 
-    return candidates.some(function matchesExactContinuation(compiled) {
-      var ranges;
-
-      if (compiled.index >= EXACT_RULE_COUNT) return false;
-      ranges = candidateData.ranges.get(compiled.index);
-      return ranges.some(function checkRange(range) {
-        var source;
-        var windowStart;
-        var match;
-
-        if (range.start > tokenStart || range.end <= tokenEnd) return false;
-        windowStart = Math.max(0, range.start - 32);
-        source = text.slice(windowStart, Math.min(text.length, range.end + 32));
-        compiled.regex.lastIndex = 0;
-        while ((match = compiled.regex.exec(source)) !== null) {
-          var matchStart = windowStart + match.index + match[1].length;
-          var matchEnd = matchStart + match[2].length;
-          if (matchStart <= tokenStart && matchEnd > tokenEnd) return true;
+    candidates.rules.forEach(function indexRule(compiled) {
+      if (compiled.index >= EXACT_RULE_COUNT) return;
+      candidates.ranges.get(compiled.index).forEach(function indexRange(range) {
+        // The range must extend strictly past the blank. Check the original
+        // text because a lexical range may be approximate.
+        var source = text.slice(range.start, range.end - 1);
+        var token;
+        while ((token = tokens.exec(source)) !== null) {
+          var start = range.start + token.index;
+          if (!byStart.has(start)) byStart.set(start, []);
+          byStart.get(start).push({ range: range, regex: compiled.regex });
         }
-        return false;
       });
+    });
+    return byStart;
+  }
+
+  function exactRuleContinuesAfterToken(text, tokenStart, tokenEnd, ranges) {
+    return ranges && ranges.some(function checkRange(candidate) {
+      var windowStart = Math.max(0, candidate.range.start - 32);
+      var source = text.slice(windowStart, candidate.range.end + 32);
+      var match;
+
+      candidate.regex.lastIndex = 0;
+      while ((match = candidate.regex.exec(source)) !== null) {
+        var matchStart = windowStart + match.index + match[1].length;
+        if (matchStart <= tokenStart && matchStart + match[2].length > tokenEnd) return true;
+      }
+      return false;
     });
   }
 
   function insertVirtualSentencePunctuation(text) {
-    var exactCandidateData;
+    var continuations;
 
     return text.replace(CENSORED_TOKEN_REGEX, function punctuateToken(token, offset) {
-      var beforeToken = text.slice(0, offset);
       var afterToken = text.slice(offset + token.length);
 
-      if (/^\s*[.!?]/.test(afterToken)) {
+      if (!/^\s*>>/.test(afterToken) &&
+          (!nextTextIsTitleCased(afterToken) || /^\s*(?:hell|christ|god)\b/i.test(afterToken))) {
         return token;
       }
 
+      var beforeToken = beforeTokenText(text, offset);
       if (QUESTION_PHRASE_REGEX.test(beforeToken) && PRONOUN_START_REGEX.test(afterToken)) {
         return token;
       }
@@ -547,20 +588,14 @@
         return token;
       }
 
-      exactCandidateData = exactCandidateData || candidateRuleData(text);
-      if (exactRuleContinuesAfterToken(text, offset, offset + token.length, exactCandidateData)) {
-        return token;
-      }
-
-      return /^\s*>>/.test(afterToken) ||
-        (nextTextIsTitleCased(afterToken) && !/^\s*(?:hell|christ|god)\b/i.test(afterToken))
-        ? token + "." : token;
+      continuations = continuations || exactContinuationRanges(text);
+      return exactRuleContinuesAfterToken(text, offset, offset + token.length, continuations.get(offset))
+        ? token : token + ".";
     });
   }
 
-  function isAdjacentToCensoredToken(text, tokenStart, tokenEnd) {
-    return /\[\s*__\s*\]\s*$/.test(text.slice(0, tokenStart)) ||
-      /^\s*\[\s*__\s*\]/.test(text.slice(tokenEnd));
+  function isAdjacentToCensoredToken(beforeToken, afterToken) {
+    return /\[\s*__\s*\]\s*$/.test(beforeToken) || /^\s*\[\s*__\s*\]/.test(afterToken);
   }
 
   function applyDeterministicRules(text, options) {
@@ -568,23 +603,17 @@
     var policy = options && options.ambiguous || "score";
     var tracing = Boolean(options && options.trace);
     var traceSlots = tracing ? new Map() : null;
+    var tokens = indexTokens(normalizedText);
 
     function resultWithTrace(result) {
       if (tracing) {
-        var token;
-        var tokenIndex = 0;
-        var tokens = /\[\s*__\s*\]/gu;
-        while ((token = tokens.exec(normalizedText)) !== null) {
-          if (![...traceSlots.values()].some(function covers(slot) {
-            return token.index >= slot.textStart && token.index < slot.textEnd;
-          })) {
-            traceSlots.set(token.index + ":" + tokens.lastIndex, {
-              tokenIndex: tokenIndex, tokenSpan: 1, textStart: token.index,
-              textEnd: tokens.lastIndex, winner: null, alternatives: []
-            });
-          }
-          tokenIndex += 1;
-        }
+        tokens.positions.forEach(function addUnmatched(token, tokenIndex) {
+          if (token.traced) return;
+          traceSlots.set(token.start + ":" + token.end, {
+            tokenIndex: tokenIndex, tokenSpan: 1, textStart: token.start,
+            textEnd: token.end, winner: null, alternatives: []
+          });
+        });
         result.trace = Array.from(traceSlots.values()).sort(function byPosition(a, b) {
           return a.textStart - b.textStart;
         });
@@ -598,7 +627,6 @@
 
     var replacements = [];
     var decisions = [];
-    var occupiedRanges = [];
 
     var candidateData = candidateRuleData(normalizedText);
 
@@ -608,6 +636,7 @@
           options.disabledRuleTemplates.indexOf(compiled.rule.template) !== -1) return;
       var ranges = candidateData.ranges.get(compiled.index);
       var startsSentence = /^\^/.test(compiled.rule.template);
+      var startsWithBlank = startsSentence && compiled.rule.template.startsWith("^[__]") && !compiled.rule.kept;
       var endsSentence = /\$$/.test(compiled.rule.template);
       var fullScan = !ranges;
       var seenMatches = new Set();
@@ -647,12 +676,23 @@
           // The range was found even when the captured word is outside the class.
           if (compiled.classSlots && !matchesWordClasses(compiled.classSlots, match)) continue;
 
-          var overlap = occupiedRanges.find(function overlaps(occupied) {
-            return tokenStart < occupied.end && tokenEnd > occupied.start;
-          });
+          var tokenIndex = tokens.byStart.get(tokenStart);
+          var beforeToken = beforeTokenText(normalizedText, tokenStart);
+          var afterToken = normalizedText.slice(tokenEnd);
           if (tokenRange.count === 1 && !compiled.rule.kept &&
-              isAdjacentToCensoredToken(normalizedText, tokenStart, tokenEnd)) continue;
+              isAdjacentToCensoredToken(beforeToken, afterToken)) continue;
 
+          // A span can cross several decisions. Preserve the first blocker
+          // in rule evaluation order, including abstentions and kept gaps.
+          var firstOccupied = decisions.length;
+          var endIndex = tokenIndex;
+          while (endIndex < tokens.positions.length && tokens.positions[endIndex].start < tokenEnd) {
+            var position = tokens.positions[endIndex];
+            if (position.occupied !== null) firstOccupied = Math.min(firstOccupied, position.occupied);
+            if (tracing) position.traced = true;
+            endIndex += 1;
+          }
+          var overlap = decisions[firstOccupied];
           if (overlap && !tracing) continue;
           var decision = candidateDecision(compiled.rule, policy);
           var traceSlot;
@@ -663,7 +703,7 @@
             traceSlot = traceSlots.get(slotKey);
             if (!traceSlot) {
               traceSlot = {
-                tokenIndex: tokenIndexBefore(normalizedText, tokenStart),
+                tokenIndex: tokenIndex,
                 tokenSpan: tokenRange.count,
                 textStart: tokenStart,
                 textEnd: tokenEnd,
@@ -685,6 +725,7 @@
           }
           if (overlap) continue;
 
+          for (var i = tokenIndex; i < endIndex; i += 1) tokens.positions[i].occupied = decisions.length;
           if (!decision) {
             decisions.push({
               rule: compiled.rule,
@@ -694,18 +735,17 @@
               support: 0,
               source: "abstain",
               word: "",
-              tokenIndex: tokenIndexBefore(normalizedText, tokenStart),
+              tokenIndex: tokenIndex,
               tokenSpan: tokenRange.count,
               textStart: tokenStart,
               textEnd: tokenEnd
             });
-            occupiedRanges.push({ start: tokenStart, end: tokenEnd, rule: compiled.rule });
             continue;
           }
 
-          var formattedWord = formatReplacement(decision.word,
-            normalizedText.slice(0, tokenStart), normalizedText.slice(tokenEnd),
-            normalizedText.slice(matchStart, compiled.rule.kept ? tokenEnd : Math.max(matchEnd, tokenEnd)));
+          var formattedWord = formatReplacement(decision.word, beforeToken, afterToken,
+            normalizedText.slice(matchStart, compiled.rule.kept ? tokenEnd : Math.max(matchEnd, tokenEnd)),
+            tokens.positions[tokenIndex].uppercase);
 
           var replacement = {
             rule: compiled.rule,
@@ -715,24 +755,20 @@
             support: decision.support,
             source: decision.source,
             word: formattedWord,
-            tokenIndex: tokenIndexBefore(normalizedText, tokenStart),
+            tokenIndex: tokenIndex,
             tokenSpan: tokenRange.count,
             textStart: tokenStart,
             textEnd: tokenEnd
           };
           replacements.push(replacement);
           decisions.push(replacement);
-
-          occupiedRanges.push({
-            start: tokenStart,
-            end: tokenEnd,
-            rule: compiled.rule
-          });
         }
         return matchCount;
       }
 
       (fullScan ? [{ start: 0, end: normalizedText.length }] : ranges).forEach(function scanRange(range) {
+        // An anchored leading blank can only pass the range check at offset zero.
+        if (startsWithBlank && range.start > 0) return;
         var windowStart = fullScan || startsSentence ? 0 : Math.max(0, range.start - 32);
         var windowEnd = fullScan ? normalizedText.length : Math.min(normalizedText.length, range.end + 32);
         scanMatches(fullScan ? normalizedText : normalizedText.slice(windowStart, windowEnd),
