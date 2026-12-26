@@ -212,8 +212,15 @@ function validateFixtureRecords(report, expected, creatorManifest) {
     }
   }
   if (summary.creatorMacro) {
+    // The pinned 1.6.3 diagnostics grouped by raw IDs/names and counted
+    // "Unknown creator". Reproduce their grouping only for archive validation.
+    const macro = expected.legacyGrouping && !prospectiveTest && !creatorManifest
+      ? evaluator.creatorMacro(report.fixtures, fixture => {
+        const key = fixture.creatorId || fixture.creator;
+        return key === "unknown" ? null : key;
+      }) : recomputed.creatorMacro;
     for (const key of ["creatorCount", "contributingCreatorCount", "attemptedCreatorCount"]) {
-      if (summary.creatorMacro[key] != null && summary.creatorMacro[key] !== recomputed.creatorMacro[key]) {
+      if (summary.creatorMacro[key] != null && summary.creatorMacro[key] !== macro[key]) {
         throw new Error(`Report summary creatorMacro.${key} does not match fixture records.`);
       }
     }
@@ -261,6 +268,7 @@ function verifySourceReport(row) {
     mode: expectedMode,
     id: row.id,
     status: row.status,
+    legacyGrouping: source.creatorGrouping === "legacy-id-or-name",
     creatorManifest: source.creatorManifest,
     creatorManifestFingerprint: source.creatorManifestFingerprint
   });
@@ -317,6 +325,9 @@ function validate(data, options = {}) {
       }
       const isStaleDiagnostic = row.status === "diagnostic" && row.diagnostic === true &&
         (row.stale === true || row.superseded === true);
+      if (row.source.creatorGrouping != null && (!isStaleDiagnostic || row.source.creatorGrouping !== "legacy-id-or-name")) {
+        throw new Error(`Invalid historical creator grouping for ${row.id}`);
+      }
       const completenessKeys = heldOut || !isStaleDiagnostic
         ? requiredFingerprintKeys(row.source.mode || row.mode, row.source.rulesScoring || row.rulesScoring)
         : rulesFingerprintKeys;
@@ -454,12 +465,16 @@ function importReport(file, options = {}) {
 function render(data) {
   const rows = data.rows.map((row) => {
     const slots = row.scoredSlots == null ? "—" : row.scoredSlots.toLocaleString("en-US");
-    const status = row.stale || row.superseded ? `${row.status} (stale/superseded)` : row.status;
+    const qualifier = row.stale || row.superseded ? " (stale/superseded)" : row.historical ? " (historical)" : "";
+    const status = row.status + qualifier;
     return `| ${row.label} | ${status} | ${slots} | ${percent(row.precision ?? (row.attempted ? row.correct / row.attempted : null))} | ${percent(row.coverage ?? (row.scoredSlots ? row.correct / row.scoredSlots : null))} |`;
   });
   const validationRows = data.rows.filter((row) => row.status === "held-out-validation" && row.available !== false);
   const testRows = data.rows.filter((row) => row.status === "held-out-test");
   const caveats = ["Development rows are in-sample."];
+  if (data.rows.some(row => row.historical && !row.source)) {
+    caveats.push("Historical development scores have no recorded evaluator fingerprints.");
+  }
   if (validationRows.length === 1 && Number.isInteger(validationRows[0].scoredSlots)) {
     caveats.push(`The ${validationRows[0].scoredSlots.toLocaleString("en-US")}-slot validation row is diagnostic only.`);
   } else if (validationRows.length) {
@@ -471,12 +486,27 @@ function render(data) {
   const staleRows = data.rows.filter((row) => row.stale || row.superseded);
   if (staleRows.length) {
     const current = currentFingerprints();
-    caveats.push("Rows marked stale/superseded describe older versions of the code. " +
-      `Current evaluator fingerprints: rules ${current.rulesFingerprint}, aux ${current.rulesAuxFingerprint}, engine ${current.rulesEngineFingerprint}.`);
+    caveats.push("Rows marked stale/superseded describe older versions of the code.");
+    const details = [];
+    for (const row of staleRows) {
+      if (!row.source) continue;
+      const source = { mode: row.mode, rulesScoring: row.rulesScoring, ...row.source };
+      const mismatches = fingerprintMismatches(source, current);
+      if (!mismatches.length) continue;
+      const keys = present => mismatches.filter(key => Boolean(source[key]) === present)
+        .map(key => key.replace(/Fingerprint$/, "")).join(", ") || "—";
+      details.push(`| ${row.label} | ${keys(true)} | ${keys(false)} |`);
+    }
+    if (details.length) {
+      caveats.push("", "<details>", "<summary>Evaluator fingerprint differences</summary>", "",
+        "| Source report | Changed | Missing |", "| --- | --- | --- |", ...details, "",
+        ...fingerprintKeys.map(key => `- ${key.replace(/Fingerprint$/, "")} \`${current[key]}\``),
+        "", "</details>");
+    }
   }
   return [
     start,
-    "### Current evaluation metrics",
+    "### Evaluation snapshot",
     "",
     "The canonical snapshot is [`docs/evaluation-metrics.json`](docs/evaluation-metrics.json), as of " + data.asOf + ".",
     "",

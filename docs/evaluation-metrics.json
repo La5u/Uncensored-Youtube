@@ -13,37 +13,40 @@
       "id": "manual-auto",
       "label": "Manual-auto",
       "tier": "manual-auto",
+      "historical": true,
       "status": "development",
       "scoredSlots": 26429,
       "attempted": 13218,
       "correct": 11843,
       "precision": 0.8959751853533061,
       "coverage": 0.44810624692572554,
-      "note": "In-sample development corpus; primary rule evidence."
+      "note": "Historical development sample. Manual captions can paraphrase or shift timing and provide secondary rule evidence."
     },
     {
       "id": "synthetic",
       "label": "Synthetic",
       "tier": "synthetic",
+      "historical": true,
       "status": "development",
       "scoredSlots": 149135,
       "attempted": 66597,
       "correct": 59895,
       "precision": 0.8993648362538853,
       "coverage": 0.40161598551647837,
-      "note": "Discovery-only synthetic tier; not a real held-out estimate."
+      "note": "Historical development sample. Same-timeline synthetic pairs provide primary rule evidence."
     },
     {
       "id": "auto-auto",
       "label": "Auto-auto",
       "tier": "auto-auto",
+      "historical": true,
       "status": "development",
       "scoredSlots": 10,
       "attempted": 8,
       "correct": 8,
       "precision": 1,
       "coverage": 0.8,
-      "note": "Only ten aligned slots; too small to drive decisions."
+      "note": "Historical development sample. Only ten aligned slots are available."
     },
     {
       "id": "held-out-validation",
@@ -140,6 +143,7 @@
       "coverage": 0.49659045326915363,
       "source": {
         "report": "tmp/popup-figures-1.6.3/js/dense-rules-only.json",
+        "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:973377dc195dd2a5c61d42abc516b81bfe37884869be9bb8ebe5afef49845323",
         "mode": "rules-only",
         "complete": true,
@@ -164,6 +168,7 @@
       "coverage": 0.8599428338097183,
       "source": {
         "report": "tmp/popup-figures-1.6.3/js/dense-whisper.json",
+        "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:4ce1ea2d0bea5f632cd45ca15f3c67bd8449691865a963cee2580eaeade7c365",
         "mode": "whisper-only",
         "complete": true,
@@ -188,6 +193,7 @@
       "coverage": 0.902817476521029,
       "source": {
         "report": "tmp/popup-figures-1.6.3/js/dense-whisper-first.json",
+        "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:766cddb695a960c394881661b16dd5e001dfde9066e54c7ddaefbe6c0e36fc43",
         "mode": "rules+whisper",
         "complete": true,
@@ -212,6 +218,7 @@
       "coverage": 0.8909759085340956,
       "source": {
         "report": "tmp/popup-figures-1.6.3/js/dense-rules-first.json",
+        "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:eaa922be34edee27ef78c6774a389baf91fb2c387b0de93023a50c3d0d92b183",
         "mode": "rules-first",
         "complete": true,

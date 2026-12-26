@@ -52,6 +52,15 @@ assert.strictEqual(strictProvenanceRequested({ strictProvenance: true }), true);
 assert.match(render(data), /Historical validation \(unverified\) \| diagnostic \| 9/);
 assert.strictEqual(data.rows.find((row) => row.id === "held-out-validation").status, "diagnostic");
 assert.match(render(data), /stale\/superseded.*describe older versions of the code/);
+assert.match(render(data), /Synthetic \| development \(historical\)/);
+const staleAudio = {
+  label: "Audio sample", status: "diagnostic", stale: true, mode: "rules-first",
+  source: { ...currentFingerprints(), decisionFingerprint: "old", transcriptGenerationFingerprint: undefined }
+};
+const rendered = render({ ...data, rows: [staleAudio] });
+assert.match(rendered, /Audio sample \| decision \| transcriptGeneration \|/);
+assert.ok(rendered.includes(currentFingerprints().decisionFingerprint));
+assert.ok(rendered.includes(currentFingerprints().transcriptGenerationFingerprint));
 assert.throws(() => validate({ ...data, rows: [{ ...manual, precision: 0 }] }), /Stale precision/);
 for (const status of ["held-out-validation", "held-out-test"]) {
   for (const strictProvenance of [false, true]) {
@@ -153,6 +162,20 @@ const copiedRow = { ...imported, id: "copied-report", source: { ...imported.sour
 assert.doesNotThrow(() => validate({ ...data, rows: [copiedRow] }));
 fs.appendFileSync(copiedReport, " ");
 assert.throws(() => validate({ ...data, rows: [copiedRow] }), /Source report fingerprint mismatch/);
+const historicalReport = {
+  ...report, fixtures: [{ ...report.fixtures[0], creator: "Unknown creator" }],
+  summary: { ...report.summary, creatorMacro: { creatorCount: 1 } }
+};
+fs.writeFileSync(copiedReport, JSON.stringify(historicalReport));
+const groupedRow = { ...copiedRow, source: { ...copiedRow.source, reportFingerprint: reportFingerprint(copiedReport) } };
+assert.throws(() => validate({ ...data, rows: [groupedRow] }), /creatorMacro.creatorCount/);
+groupedRow.source.creatorGrouping = "legacy-id-or-name";
+assert.doesNotThrow(() => validate({ ...data, rows: [groupedRow] }, { strictProvenance: true }));
+assert.throws(() => validate({ ...data, rows: [{ ...groupedRow, status: "development" }] }), /historical creator grouping/);
+historicalReport.summary.creatorMacro.creatorCount = 2;
+fs.writeFileSync(copiedReport, JSON.stringify(historicalReport));
+groupedRow.source.reportFingerprint = reportFingerprint(copiedReport);
+assert.throws(() => validate({ ...data, rows: [groupedRow] }), /creatorMacro.creatorCount/);
 const manifestPath = path.join(temporaryDirectory, "creator-manifest.json");
 const manifestRaw = JSON.stringify({
   version: 1,

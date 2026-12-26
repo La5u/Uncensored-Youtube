@@ -427,7 +427,9 @@ async function createTranscriber(dir = "") {
 
   const asr = await pipeline("automatic-speech-recognition", model.name, {
     dtype: "q8",
-    device: "cpu"
+    device: "cpu",
+    // Keep local benchmarks on the same thread budget as the browser.
+    session_options: { intraOpNumThreads: 1, interOpNumThreads: 1 }
   });
   return { transformers, asr };
 }
@@ -940,10 +942,10 @@ function changedRuleTemplates(previous, current) {
   };
 }
 
-function creatorMacro(fixtures) {
+function creatorMacro(fixtures, identify = creatorKey) {
   const buckets = new Map();
   fixtures.forEach((fixture) => {
-    const key = creatorKey(fixture);
+    const key = identify(fixture);
     if (!key) return;
     const bucket = buckets.get(key) || {
       fixtureCount: 0, scoredCount: 0, attemptedCount: 0, correctCount: 0

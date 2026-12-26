@@ -87,7 +87,8 @@ function decodeSlice({ file, seek, duration }, format) {
   const data = format === "wav" ? stdout.indexOf("data", 12) : 0;
   const samples = format === "wav" ? (stdout.length - data - 8) / 2 : stdout.length / 4;
   if (data < 0 || !Number.isInteger(samples) || samples <= 0 || samples < (duration - TOLERANCE) * 16000) {
-    throw new Error(`Incomplete decoded audio from ${file} for ${duration}s`);
+    throw Object.assign(new Error(`Incomplete decoded audio from ${file} for ${duration}s`),
+      { code: "NO_AUDIO_COVERAGE" });
   }
   return stdout;
 }
