@@ -14,6 +14,25 @@
   var activeTabs = new Set();
   var speedUpdates = Promise.resolve();
 
+  // Chromium can restart the service worker while its offscreen workers
+  // are still busy. Only tab IDs survive in session storage, never captions.
+  var tabSession = useOffscreen && runtime.storage && runtime.storage.session;
+  var restoringTabs = tabSession && tabSession.get({ activeWhisperTabs: [] }).then(function restore(values) {
+    activeTabs = new Set(values.activeWhisperTabs);
+  }).catch(function useLocalState() {}).finally(function restored() {
+    restoringTabs = null;
+  });
+
+  function setTabActive(id, active) {
+    if (typeof id !== "number" || activeTabs.has(id) === active) return;
+    if (active) activeTabs.add(id);
+    else activeTabs.delete(id);
+    if (tabSession) {
+      tabSession.set({ activeWhisperTabs: Array.from(activeTabs) }).catch(function useLocalState() {});
+    }
+    if (!active) closeIdleHost();
+  }
+
   function senderTabId(sender) {
     return sender && sender.tab && sender.tab.id;
   }
@@ -62,7 +81,7 @@
 
   function finishTextRequest() {
     textRequests -= 1;
-    if (textRequests || activeTabs.size) return;
+    if (textRequests) return;
     textIdleTimer = setTimeout(function afterTextQueue() {
       textIdleTimer = null;
       closeIdleHost();
@@ -116,24 +135,18 @@
   }
 
   runtime.runtime.onMessage.addListener(function onWhisperMessage(message, sender, sendResponse) {
-      if (!message) return;
+      if (!message || !(message.uncensoredActive || message.uncensoredIdle || message.uncensoredWhisper)) return;
+      if (restoringTabs) {
+        restoringTabs.then(function afterRestore() { onWhisperMessage(message, sender, sendResponse); });
+        return true;
+      }
 
-      if (message.uncensoredIdle) {
-        var idleTabId = senderTabId(sender);
-        activeTabs.delete(idleTabId);
-        closeIdleHost();
+      if (message.uncensoredIdle || message.uncensoredActive) {
+        setTabActive(senderTabId(sender), !message.uncensoredIdle);
         sendResponse({ ok: true });
         return;
       }
 
-      if (message.uncensoredActive) {
-        var activeTabId = senderTabId(sender);
-        if (typeof activeTabId === "number") activeTabs.add(activeTabId);
-        sendResponse({ ok: true });
-        return;
-      }
-
-      if (!message.uncensoredWhisper) return;
       if (message.type === "recordSpeed") {
         recordWhisperSpeed(message.data).then(function recorded() {
           sendResponse({ ok: true });
@@ -148,8 +161,7 @@
         if (textIdleTimer !== null) clearTimeout(textIdleTimer);
         textIdleTimer = null;
       } else if (message.type === "preload" || message.type === "transcribe") {
-        var whisperTabId = senderTabId(sender);
-        if (typeof whisperTabId === "number") activeTabs.add(whisperTabId);
+        setTabActive(senderTabId(sender), true);
       } else {
         return;
       }
@@ -167,8 +179,8 @@
   var tabs = root.chrome && root.chrome.tabs || runtime.tabs;
   if (tabs && tabs.onRemoved) {
     tabs.onRemoved.addListener(function tabRemoved(tabId) {
-      activeTabs.delete(tabId);
-      closeIdleHost();
+      if (restoringTabs) restoringTabs.then(function afterRestore() { setTabActive(tabId, false); });
+      else setTabActive(tabId, false);
     });
   }
 })(typeof globalThis !== "undefined" ? globalThis : this);

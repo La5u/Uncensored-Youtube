@@ -696,18 +696,31 @@
     }
   }
 
+  // An evicted host or crashed worker can reject all tabs at once. The
+  // worker reloads its own weights, so a current request can retry once.
+  function textRequest(type, data) {
+    var track = captionTokens;
+    var generation = captionGeneration;
+    var seek = seekGeneration;
+    return bgMessage(type, data).catch(function retryCurrent(error) {
+      if (!canUseTextModel() || generation !== captionGeneration ||
+          type === "scoreText" && (track !== captionTokens || seek !== seekGeneration)) throw error;
+      return bgMessage(type, data);
+    });
+  }
+
   function ensureTextModel() {
     if (!canUseTextModel() || textModelState !== "idle") return;
-    var navigation = navigationGeneration;
+    var generation = captionGeneration;
     textModelState = "loading";
-    bgMessage("loadTextModel").then(function loaded(result) {
+    textRequest("loadTextModel").then(function loaded(result) {
       if (!Number.isInteger(result.win) || result.win < 1) throw new Error("Missing text window size");
       textModelWindow = result.win;
       textModelState = "ready";
       debugLog("text model loaded", { models: result.models, simd: result.simd });
       if (captionTokens.length) scheduleTextModelQueue();
     }).catch(function loadFailed(error) {
-      if (navigation === navigationGeneration) return textModelFailed(error);
+      if (generation === captionGeneration && canUseTextModel()) return textModelFailed(error);
       textModelState = "idle";
       if (captionTokens.length) ensureTextModel();
     });
@@ -727,7 +740,7 @@
       var ctx = api.prepareTrack(token.rawContext || token.context || "");
       slices = api.slicesAt(textModelWindow, ctx, 0);
     }
-    return slices ? bgMessage("scoreText", slices) : { word: "", p: 0 };
+    return slices ? textRequest("scoreText", slices) : { word: "", p: 0 };
   }
 
   function applyTextModelDecision(token, score) {
@@ -1203,6 +1216,7 @@
       }
     }
     if (trackChanged || contextChanged || data.captionRevision !== captionRevision) {
+      if (textModelState === "failed") textModelState = "idle";
       displayedRules.clear();
       captionRevision = data.captionRevision;
       resolvedTokens.clear(); // Republish still-valid resolutions to the page for this body.
@@ -1506,6 +1520,10 @@
   }
 
   function captionSeekFinished() {
+    if (textModelState === "failed" && options.rulesEnabled && !options.whisperFirst) {
+      textModelState = "idle";
+      rememberTimedTextTokens(captionTokens);
+    }
     scheduleVisibleCaptionResolution();
     scheduleWhisperQueue();
   }
@@ -1532,6 +1550,7 @@
       var changed = previousRulesEnabled !== options.rulesEnabled || previousWhisperEnabled !== options.whisperEnabled ||
         previousWhisperFirst !== options.whisperFirst || previousAcousticHead !== options.acousticHead;
       if (changed) {
+        if (textModelState === "failed") textModelState = "idle";
         displayedRules.clear();
         captionGeneration += 1;
         pendingTokens.clear();

@@ -567,17 +567,66 @@ test("Text windows are bounded and prioritize the playhead after a seek", async 
   assert.strictEqual(requests.length, 0);
 });
 
+test("A transient text host failure retries the current window without disabling the video", async () => {
+  for (const type of ["loadTextModel", "scoreText"]) {
+    for (const browser of [true, false]) {
+      const h = makeHarness([], browser);
+      h.textWorker((data, done) => done({ word: "shit", p: 0.97 }));
+      const runtime = h.context.chrome.runtime;
+      const send = runtime.sendMessage;
+      let attempts = 0;
+      runtime.sendMessage = (message, callback) => {
+        if (message.type === type && ++attempts === 1) return callback({ error: "host evicted" });
+        send(message, callback);
+      };
+      const data = { tokens: [h.token(0), h.token(1)], timeline: [] };
+      h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false }, data, "a");
+      await h.advance(0);
+      assert.strictEqual(attempts, type === "loadTextModel" ? 2 : 3);
+      assert.deepStrictEqual(h.posted.map(m => JSON.parse(m.uncensoredWhisperResolution).word), ["shit", "shit"]);
+    }
+  }
+});
+
+test("A failed load releases the gates until the next seek", async () => {
+  const h = makeHarness([]);
+  h.textWorker((data, done) => done({ word: "shit", p: 0.99 }));
+  const runtime = h.context.chrome.runtime;
+  const send = runtime.sendMessage;
+  let attempts = 0;
+  runtime.sendMessage = (message, callback) => {
+    if (message.type !== "loadTextModel") return send(message, callback);
+    attempts++;
+    callback({ error: "timeout" });
+  };
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: true }, { tokens: [h.token(0)], timeline: [] }, "a");
+  await h.advance(0);
+  assert.strictEqual(attempts, 2);
+  assert.strictEqual(h.audio.pendingTokenValues()[0].textModelPending, false);
+  runtime.sendMessage = send;
+  h.listeners.seeking();
+  h.listeners.seeked();
+  await h.advance(0);
+  assert.strictEqual(h.messages.filter(m => m.type === "scoreText").length, 1);
+  assert.strictEqual(JSON.parse(h.posted[0].uncensoredWhisperResolution).word, "shit");
+});
+
 test("Scoring failure unblocks every pending Whisper slot and uses deterministic fallback", async () => {
   const h = makeHarness([]);
   h.textWorker((data, done) => done({ error: "worker lost" }));
   const tokens = [{ ...h.token(0), deterministicWord: "fuck" }, h.token(1), h.token(2)];
   h.audio.setOptions({ rulesEnabled: true, whisperEnabled: true }, { tokens, timeline: [] }, "a");
   await h.advance(0);
-  assert.strictEqual(h.messages.filter(m => m.type === "scoreText").length, 1);
+  assert.strictEqual(h.messages.filter(m => m.type === "scoreText").length, 2, "one bounded retry");
   assert.ok(h.messages.some(m => m.type === "preload"));
   assert.deepStrictEqual(Array.from(h.audio.pendingTokenValues(), t => [t.tokenIndex, t.textModelPending]),
     [[1, false], [2, false]]);
   assert.strictEqual(JSON.parse(h.posted[0].uncensoredWhisperResolution).word, "fuck");
+  h.textWorker((data, done) => done({ word: "shit", p: 0.99 }));
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false });
+  await h.advance(0);
+  assert.strictEqual(h.messages.filter(m => m.type === "scoreText").length, 5, "a mode change can recover");
+  assert.strictEqual(JSON.parse(h.posted.at(-1).uncensoredWhisperResolution).source, "text-model");
 });
 
 test("Provisional text-model fill is replaced on the same DOM node by Whisper", async () => {
