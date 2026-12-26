@@ -484,6 +484,8 @@
   }
 
   var exports = Object.freeze({
+    getEventText: getEventText,
+    countCensoredTokens: countCensoredTokens,
     replaceSegmentTokens: replaceSegmentTokens,
     patchTimedTextBodyWithOverrides: patchTimedTextBodyWithOverrides,
     collectTimedTextData: collectTimedTextData,

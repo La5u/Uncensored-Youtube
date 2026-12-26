@@ -55,6 +55,51 @@ class SupervisorTests(unittest.TestCase):
         with patch.object(vpn.time, 'time', return_value=time.time() + 1300):
             self.assertTrue(vpn.health(self.lane))
 
+    def test_missing_log_starts_at_zero(self):
+        self.log.unlink()
+        (self.root / 'report.json').write_text('{"queueComplete": false}')
+        config = dict(namespaces=['uncensored-vpn-test'], lanes=[self.lane], inspectRecentLogOnStart=True)
+        with patch.object(vpn, 'processes', return_value={}), \
+                patch.object(vpn, 'probe_result', return_value='ok'), \
+                patch.object(vpn, 'start') as start, \
+                patch.object(vpn.time, 'sleep', side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                vpn.monitor(config)
+            start.assert_called_once_with(self.lane, 'uncensored-vpn-test')
+        self.assertEqual(self.lane['offset'], 0)
+        self.log.write_text('[yt-dlp] rate limited; pausing new requests\n')
+        self.assertTrue(vpn.health(self.lane))
+
+    def test_log_disappears_between_reads(self):
+        self.log.write_text('[yt-dlp] rate limited; pausing new re')
+        self.assertFalse(vpn.health(self.lane))
+        self.log.unlink()
+        self.assertFalse(vpn.health(self.lane))
+        self.log.write_text('quests for 240s\n')
+        self.assertFalse(vpn.health(self.lane))
+
+    def test_exit_during_signal_continues_tree_and_skips_reused_pid(self):
+        tree = {41: (1, 'root', []), 42: (41, 'child', []), 43: (41, 'old', [])}
+        current = dict(tree)
+        current[43] = (1, 'reused', [])
+
+        def terminate(pid, sig):
+            current.pop(pid)
+            if pid == 41:
+                raise ProcessLookupError
+
+        with patch.object(vpn, 'processes', side_effect=[tree, current, current, current, current]), \
+                patch.object(vpn.os, 'kill', side_effect=terminate) as kill:
+            vpn.stop_tree(41)
+        self.assertCountEqual([c.args for c in kill.call_args_list],
+                              [(41, vpn.signal.SIGTERM), (42, vpn.signal.SIGTERM)])
+
+    def test_signal_permission_failure_is_not_an_exit(self):
+        with patch.object(vpn, 'processes', return_value={41: (1, 'root', [])}), \
+                patch.object(vpn.os, 'kill', side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                vpn.stop_tree(41)
+
     def test_explicit_separate_modes_and_unique_ledgers(self):
         config = dict(namespaces=['uncensored-vpn-nl-free-237'], lanes=[self.lane])
         vpn.validate(config)

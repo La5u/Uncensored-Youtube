@@ -123,7 +123,10 @@ def stop_tree(pid):
         for p, identity in identities.items():
             current = processes().get(p)
             if current and current[1] == identity:
-                os.kill(p, sig)
+                try:
+                    os.kill(p, sig)
+                except ProcessLookupError:
+                    pass  # Exited after the identity check. Continue with the rest of the tree.
         deadline = time.monotonic() + (30 if sig == signal.SIGTERM else 5)
         while time.monotonic() < deadline:
             current = processes()
@@ -135,15 +138,18 @@ def stop_tree(pid):
 
 def health(lane):
     path = ROOT / lane['log']
-    if not path.exists():
+    try:
+        with path.open('rb') as stream:
+            stat = os.fstat(stream.fileno())
+            if stat.st_size < lane['offset']:
+                lane['offset'] = 0
+                lane['pending'] = ''
+            stream.seek(lane['offset'])
+            chunk = stream.read()
+            lane['offset'] = stream.tell()
+    except FileNotFoundError:
+        lane['offset'], lane['pending'] = 0, ''
         return False
-    size = path.stat().st_size
-    if size < lane['offset']:
-        lane['offset'] = 0
-    with path.open('rb') as stream:
-        stream.seek(lane['offset'])
-        chunk = stream.read()
-        lane['offset'] = stream.tell()
     lane['pending'] += chunk.decode(errors='replace')
     lines = lane['pending'].split('\n')
     lane['pending'] = lines.pop()
@@ -156,7 +162,7 @@ def health(lane):
             lane['blocked'] = False
     # The downloader has already exhausted its own retries before FAILURE is logged.
     # Probe/rotate now instead of waiting through repeated four-minute backoffs.
-    return lane['failures'] >= 1 or time.time() - path.stat().st_mtime > 1200
+    return lane['failures'] >= 1 or time.time() - stat.st_mtime > 1200
 
 
 def prepare_namespace(ns, allowed):
@@ -242,7 +248,10 @@ def main(config):
 def monitor(config):
     cooldown, children = {}, []
     for lane in config['lanes']:
-        size = (ROOT / lane['log']).stat().st_size
+        try:
+            size = (ROOT / lane['log']).stat().st_size
+        except FileNotFoundError:
+            size = 0
         offset = max(0, size - 8192) if config.get('inspectRecentLogOnStart') is True else size
         lane.update(offset=offset, failures=0, pending='', next=0,
                     turn=time.monotonic() if workers(lane, processes()) else 0)

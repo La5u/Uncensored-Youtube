@@ -15,8 +15,9 @@ const audioDir = path.join(fixturesDir, "audio");
 const channelsPath = path.join(__dirname, "paired-caption-channels.json");
 const reportPath = path.join(root, "corpus/generated/paired-caption-download-report.json");
 const checkedLedgerPath = path.join(root, "corpus/generated/checked-video-ledger.json");
-const CENSORED_RE = /\[\s*__\s*\]/gu;
-const { ALLOWED_WORDS } = require("../src/rules-data");
+const { ALLOWED_WORDS, CENSORED_TOKEN_REGEX } = require("../src/rules");
+const { getEventText, countCensoredTokens } = require("../src/timedtext");
+const CENSORED_RE = new RegExp(CENSORED_TOKEN_REGEX.source, "u");
 const { groundTruthWords } = require("./evaluation-alignment");
 const ALLOWED_WORDS_RE = new RegExp(
   `(^|[^A-Za-z0-9])(?:${ALLOWED_WORDS.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/'/g, "['\\u2019]")).join("|")})(?=$|[^A-Za-z0-9])`,
@@ -569,7 +570,7 @@ function readCaptionText(filePath) {
   try {
     const json = JSON.parse(fs.readFileSync(filePath, "utf8"));
     return (json.events || []).map((event) =>
-      Array.isArray(event.segs) ? event.segs.map((seg) => seg.utf8 || "").join("") : ""
+      Array.isArray(event?.segs) ? getEventText(event) : ""
     ).join(" ");
   } catch {
     return "";
@@ -578,8 +579,20 @@ function readCaptionText(filePath) {
 
 function countCensored(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return 0;
-  const matches = fs.readFileSync(filePath, "utf8").match(CENSORED_RE);
-  return matches ? matches.length : 0;
+  const body = fs.readFileSync(filePath, "utf8");
+  let payload;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return 0; // An unreadable caption has no verifiable slots, even if its raw bytes match.
+  }
+  if (!Array.isArray(payload?.events)) return 0;
+  // Join only within a cue. Counting needs neither timestamps nor spoken context.
+  let count = 0;
+  for (const event of payload.events) {
+    if (Array.isArray(event?.segs)) count += countCensoredTokens(getEventText(event));
+  }
+  return count;
 }
 
 function hasSwears(filePath) {
@@ -608,7 +621,7 @@ function captionEvents(filePath) {
     return (payload.events || []).map((event) => ({
       start: Number(event.tStartMs || 0),
       end: Number(event.tStartMs || 0) + Number(event.dDurationMs || 0),
-      text: (event.segs || []).map((segment) => segment.utf8 || "").join("")
+      text: Array.isArray(event.segs) ? getEventText(event) : ""
     }));
   } catch {
     return [];
@@ -624,10 +637,9 @@ function hasTimedGroundTruth(censoredPath, uncensoredPath, requireSameTimeline =
     ));
   let found = false;
   const valid = sameTimeline && censoredEvents.every((event, index) => {
-    CENSORED_RE.lastIndex = 0;
     if (!CENSORED_RE.test(event.text)) return true;
     found = true;
-    const pattern = event.text.split(/\[\s*__\s*\]/u)
+    const pattern = event.text.split(CENSORED_RE)
       .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
       .join("([\\s\\S]*?)");
     const match = new RegExp(`^${pattern}$`, "u").exec(uncensoredEvents[index].text);
@@ -637,10 +649,7 @@ function hasTimedGroundTruth(censoredPath, uncensoredPath, requireSameTimeline =
   });
   if (found && valid) return true;
   if (requireSameTimeline) return false;
-  const censored = censoredEvents.filter((event) => {
-    CENSORED_RE.lastIndex = 0;
-    return CENSORED_RE.test(event.text);
-  });
+  const censored = censoredEvents.filter((event) => CENSORED_RE.test(event.text));
   const uncensored = uncensoredEvents.filter((event) => groundTruthWords(event.text).length);
   return censored.some((slot) => uncensored.some((candidate) => (
     candidate.start <= slot.end + 1500 && candidate.end >= slot.start - 1500
@@ -1544,6 +1553,7 @@ module.exports = {
   acquireReportLock,
   allConfiguredChannelsComplete,
   classifyPairKind,
+  countCensored,
   checkedVideoKey,
   checkedVideoType,
   distributedSample,

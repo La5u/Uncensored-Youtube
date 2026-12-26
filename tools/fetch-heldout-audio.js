@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const { execFileSync, spawn, spawnSync } = require("child_process");
+const { collectTimedTextData } = require("../src/timedtext");
 const { hasAudio, audioFiles, covers, probeAudio, sourceDuration } = require("./audio-coverage");
 const root = path.join(__dirname, "..");
 const geographicRestriction = /not made this video available in your country/i;
@@ -44,9 +45,16 @@ function atomicJson(file, data) {
 function sections(id, fixturesDir) {
   const caption = path.join(fixturesDir, `${id}_auto.en.json3`);
   if (!fs.existsSync(caption)) return null;
-  const times = (JSON.parse(fs.readFileSync(caption, "utf8")).events || []).flatMap((event) =>
-    (event.segs || []).filter((seg) => /\[\s*__\s*\]/.test(seg.utf8 || ""))
-      .map((seg) => ((event.tStartMs || 0) + (seg.tOffsetMs || 0)) / 1000)).sort((a, b) => a - b);
+  const body = fs.readFileSync(caption, "utf8");
+  const { parsed, tokens } = collectTimedTextData(body, false);
+  // The runtime treats both empty and malformed tracks as unparsed. Don't
+  // turn a parse failure into a request for the entire audio track.
+  if (!parsed) {
+    const events = JSON.parse(body).events || [];
+    if (!Array.isArray(events) || events.length) throw new Error(`Invalid captions for ${id}`);
+    return null;
+  }
+  const times = tokens.map((token) => token.timeSeconds).sort((a, b) => a - b);
   const merged = [];
   for (const time of times) {
     const start = Math.max(0, Math.floor(time - 35)), end = Math.ceil(time + 30);

@@ -3,20 +3,18 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 
 const root = path.join(__dirname, "..");
-const manifest = require("./whisper-audio-fixtures.json");
 const outputDir = path.join(root, "test-fixtures");
-const requested = new Set(process.argv.slice(2));
-const fixtures = requested.size
-  ? manifest.filter((item) => requested.has(item.name))
-  : manifest;
 
-if (!fixtures.length || requested.size !== fixtures.length) {
-  throw new Error("Unknown fixture ID.");
+function selectFixtures(manifest, argv) {
+  const requested = new Set(argv);
+  const fixtures = requested.size ? manifest.filter((item) => requested.has(item.name)) : manifest;
+  if (!fixtures.length || (requested.size && requested.size !== fixtures.length)) {
+    throw new Error("Unknown fixture ID.");
+  }
+  return fixtures;
 }
 
-fs.mkdirSync(path.join(outputDir, "audio"), { recursive: true });
-
-for (const item of fixtures) {
+function downloadFixture(item) {
   const autoBase = item.censored.replace(/\.en\.json3$/, "");
   const manualBase = item.uncensored.replace(/\.en\.json3$/, "");
   const audioBase = autoBase.replace(/_auto$/, "");
@@ -45,3 +43,11 @@ for (const item of fixtures) {
     throw new Error(`Missing English caption track for ${item.name}.`);
   }
 }
+
+if (require.main === module) {
+  const fixtures = selectFixtures(require("./whisper-audio-fixtures.json"), process.argv.slice(2));
+  fs.mkdirSync(path.join(outputDir, "audio"), { recursive: true });
+  for (const item of fixtures) downloadFixture(item);
+}
+
+module.exports = { selectFixtures };
