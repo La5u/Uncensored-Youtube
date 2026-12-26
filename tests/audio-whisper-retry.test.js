@@ -443,6 +443,21 @@ test("Whisper first releases painted rule words on a new revision, track or mode
   }
 });
 
+test("A row painted before the new track notification can still use the new answer", () => {
+  const h = makeHarness([]);
+  const raw = "say [__] now";
+  const cue = word => ({
+    tokens: [{ ...h.token(0), deterministicWord: word }],
+    timeline: [timedCue(raw, 0, 3)]
+  });
+  h.audio.setOptions({ whisperFirst: true }, cue("fuck"), "first");
+  // The page can insert a row immediately. The hook reports the new track
+  // on the next task, after the mutation observer used the previous one.
+  assert.strictEqual(h.renderCaption(raw), "say fuck now");
+  h.audio.rememberTimedTextData(cue("shit"), "second");
+  assert.strictEqual(h.segments[0].textContent, "say shit now");
+});
+
 test("Standalone [ __ ] cue resolves using active cue time", async () => {
   const h = makeHarness([(callback) => callback({ decision: { decisions: [
     { word: "fuck", evidence: "candidate-score" }

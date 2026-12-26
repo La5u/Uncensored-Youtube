@@ -1213,7 +1213,8 @@
       audioDecisions.clear();
       failedTokens.clear();
       retryAudio.clear();
-      renderedCaptions = new WeakMap();
+      // The observer can patch the new row before its track notification.
+      // Keep the original marker on any surviving DOM node for remapping.
       lastPatchedCaptionText = "";
     } else {
       retireChangedTokens(captionTokens);
