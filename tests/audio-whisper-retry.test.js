@@ -410,11 +410,17 @@ test("Whisper first keeps only painted rules stable and still fills sibling slot
     await h.advance(0);
     frames.splice(0).forEach(cb => cb());
     h.context.requestAnimationFrame = cb => cb();
-    const shown = timing === "late" || timing === "restored tab" ? "say fuck and fuck now" : "say shit and fuck now";
+    const pinned = timing === "late" || timing === "restored tab";
+    const shown = pinned ? "say fuck and fuck now" : "say shit and fuck now";
+    const published = () => h.posted.map(m => JSON.parse(m.uncensoredWhisperResolution))
+      .filter(r => r.source === "media").map(r => [r.tokenIndex, r.word]).sort();
+    assert.deepStrictEqual(published(), pinned ? [[1, "fuck"]] : [[0, "shit"], [1, "fuck"]],
+      timing + " on a repeated caption request");
     if (timing !== "early") assert.strictEqual(h.segments[0].textContent, shown, timing);
     assert.strictEqual(h.renderCaption(raw), shown, timing + " on a rebuilt row");
     h.listeners.seeking();
     assert.strictEqual(h.segments[0].textContent, "say shit and fuck now", "seeking uses the audio cache");
+    assert.deepStrictEqual(published(), [[0, "shit"], [1, "fuck"]], "publish late audio on replay");
     assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, 1);
   }
 });

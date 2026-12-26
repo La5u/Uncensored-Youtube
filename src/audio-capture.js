@@ -604,17 +604,20 @@
     return resolution.source === "media" ? options.whisperEnabled : options.rulesEnabled;
   }
 
-  function notifyTimedTextResolution(token, word, source, evidence) {
+  function notifyTimedTextResolution(slot, word, source, evidence) {
     var detail;
 
-    if (typeof token.tokenIndex !== "number" || token.tokenIndex < 0 ||
+    // A repeat caption request must not bake late audio into a row while
+    // the viewer is still seeing the fallback. Publish it on the next seek.
+    if (typeof slot.tokenIndex !== "number" || slot.tokenIndex < 0 ||
+        source === "media" && word && displayedRules.has(slot.tokenIndex) ||
         source === "deterministic" && evidence !== "rule") {
       return;
     }
 
     try {
       detail = JSON.stringify({
-        tokenIndex: token.tokenIndex,
+        tokenIndex: slot.tokenIndex,
         word: word,
         source: source,
         evidence: evidence,
@@ -1540,7 +1543,13 @@
   function captionSeekStarted() {
     seekGeneration += 1;
     lastPatchedCaptionText = "";
-    displayedRules.clear();
+    displayedRules.forEach(function releaseShownRule(shown, index) {
+      displayedRules.delete(index);
+      var answer = resolutionForTokenIndex(index);
+      if (answer && answer.source === "media") {
+        notifyTimedTextResolution(answer, answer.word, answer.source, answer.evidence);
+      }
+    });
     scheduleVisibleCaptionResolution();
     scheduleWhisperQueue();
   }
