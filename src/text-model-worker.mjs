@@ -27,7 +27,12 @@ async function loadModel() {
 globalThis.onmessage = async function onTextMessage(event) {
   const { id, type, left, right } = event.data;
   try {
-    if (!ready) ready = loadModel();
+    if (!ready) {
+      ready = loadModel().catch(error => {
+        ready = null;
+        throw error;
+      });
+    }
     const model = await ready;
     if (type === "loadTextModel") {
       globalThis.postMessage({ id, ok: true, win: model.win, models: model.models.length, simd: Boolean(model.linear) });
@@ -37,7 +42,6 @@ globalThis.onmessage = async function onTextMessage(event) {
       globalThis.postMessage({ id, ok: true, decision: { word, p, probs } });
     }
   } catch (error) {
-    ready = null;
     globalThis.postMessage({ id, ok: false, error: error.message || String(error) });
   }
 };

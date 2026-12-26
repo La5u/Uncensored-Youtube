@@ -5,19 +5,25 @@
 
   var runtime = (root.browser || root.chrome).runtime;
 
-  function channel(script) {
+  function channel(script, serial) {
     var worker = null;
     var nextId = 1;
     var pending = new Map();
+    var loading = null;
+
+    function remove(job) {
+      clearTimeout(job.timer);
+      pending.delete(job.id);
+      if (job === loading) loading = null;
+    }
 
     function stop(reason) {
       if (worker) worker.terminate();
       worker = null;
       pending.forEach(function fail(request) {
-        clearTimeout(request.timer);
+        remove(request);
         request.reject(new Error(reason || "Worker failed"));
       });
-      pending.clear();
     }
 
     function getWorker() {
@@ -27,11 +33,16 @@
       created.onmessage = function workerMessage(event) {
         var message = event.data || {};
         var request = pending.get(message.id);
-        if (!request || worker !== created) return;
-        clearTimeout(request.timer);
-        pending.delete(message.id);
+        if (!request || request.waiting || worker !== created) return;
+        remove(request);
         if (message.ok) request.resolve(message.decision || message);
         else request.reject(new Error(message.error || "Worker failed"));
+        // A failed transfer must not strand the next tab in the queue.
+        if (serial) {
+          for (var next of pending.values()) {
+            if (post(next)) break;
+          }
+        }
       };
       created.onerror = function workerError(event) {
         if (worker === created) stop(event && event.message);
@@ -39,30 +50,51 @@
       return created;
     }
 
+    function post(job) {
+      if (job.waiting) clearTimeout(job.timer);
+      job.waiting = false;
+      job.timer = setTimeout(function timedOut() {
+        stop("Worker timed out");
+      }, job.type === "transcribe" ? 60000 : 30000);
+      try {
+        var transfer = job.type === "transcribe" && job.data && job.data.audio ? [job.data.audio] : [];
+        getWorker().postMessage(Object.assign({}, job.data, { id: job.id, type: job.type }), transfer);
+        return true;
+      } catch (error) {
+        remove(job);
+        job.reject(error);
+        return false;
+      }
+    }
+
     function request(type, data) {
-      return new Promise(function waitForWorker(resolve, reject) {
-        var target = getWorker();
-        var id = nextId++;
-        var timer = setTimeout(function timedOut() {
-          stop("Worker timed out");
-        }, type === "transcribe" ? 60000 : 30000);
-        pending.set(id, { resolve: resolve, reject: reject, timer: timer });
-        try {
-          var transfer = type === "transcribe" && data && data.audio ? [data.audio] : [];
-          target.postMessage(Object.assign({}, data, { id: id, type: type }), transfer);
-        } catch (error) {
-          clearTimeout(timer);
-          pending.delete(id);
-          reject(error);
+      var load = type === "preload" || type === "loadTextModel";
+      if (load && loading) return loading.promise;
+      var job = { id: nextId++, type: type, data: data };
+      job.promise = new Promise(function waitForWorker(resolve, reject) {
+        job.resolve = resolve;
+        job.reject = reject;
+        if (load) loading = job;
+        pending.set(job.id, job);
+        // Whisper runs one job at a time. Expire waiters locally, before transfer.
+        if (serial && pending.size > 1) {
+          job.waiting = true;
+          job.timer = setTimeout(function queueTimeout() {
+            remove(job);
+            reject(new Error("Worker queue timed out"));
+          }, 60000);
+        } else {
+          post(job);
         }
       });
+      return job.promise;
     }
 
     return { request: request, stop: stop };
   }
 
   var text = channel("src/text-model-worker.mjs");
-  var whisper = channel("src/whisper-module-worker.js");
+  var whisper = channel("src/whisper-module-worker.js", true);
   root.UncensoredInferenceHost = Object.freeze({
     request: function request(type, data) {
       if (type === "loadTextModel" || type === "scoreText") return text.request(type, data);

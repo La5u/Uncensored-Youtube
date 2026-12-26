@@ -37,17 +37,23 @@
     return sender && sender.tab && sender.tab.id;
   }
 
+  function offscreenContexts() {
+    return runtime.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [runtime.runtime.getURL("src/offscreen.html")]
+    });
+  }
+
   function ensureOffscreen() {
     if (offscreenClosing) {
-      return offscreenClosing.then(ensureOffscreen);
+      return offscreenClosing.then(function afterClose() {
+        if (!hostBusy()) throw new Error("Extension host stopped");
+        return ensureOffscreen();
+      });
     }
     if (offscreenReady) return offscreenReady;
 
-    var url = runtime.runtime.getURL("src/offscreen.html");
-    offscreenReady = runtime.runtime.getContexts({
-      contextTypes: ["OFFSCREEN_DOCUMENT"],
-      documentUrls: [url]
-    }).then(function createIfMissing(contexts) {
+    offscreenReady = offscreenContexts().then(function createIfMissing(contexts) {
       if (contexts.length) return;
       return offscreen.createDocument({
         url: "src/offscreen.html",
@@ -88,23 +94,27 @@
     }, 5000);
   }
 
+  function hostBusy() {
+    return activeTabs.size || textRequests || textIdleTimer !== null;
+  }
+
   function closeIdleHost() {
-    if (activeTabs.size || textRequests || textIdleTimer !== null || offscreenClosing) return;
+    if (hostBusy() || offscreenClosing) return;
     if (!useOffscreen) {
       root.UncensoredInferenceHost.shutdown();
       return;
     }
 
-    offscreenReady = null;
-    offscreenClosing = runtime.runtime.getContexts({
-      contextTypes: ["OFFSCREEN_DOCUMENT"],
-      documentUrls: [runtime.runtime.getURL("src/offscreen.html")]
-    }).then(function closeExisting(contexts) {
+    // Let an in-flight create finish so the last idle cannot miss the new document.
+    offscreenClosing = Promise.resolve(offscreenReady).then(offscreenContexts).then(function closeExisting(contexts) {
+      if (contexts.length && hostBusy()) return;
+      offscreenReady = null;
       if (!contexts.length) return;
       return runtime.runtime.sendMessage({
         uncensoredOffscreen: true,
         kind: "shutdown"
       }).catch(function ignoreShutdownError() {}).then(function closeDocument() {
+        if (hostBusy()) return;
         return offscreen.closeDocument();
       });
     }).catch(function ignoreCloseError() {}).finally(function closed() {
