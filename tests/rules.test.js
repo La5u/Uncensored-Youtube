@@ -640,6 +640,9 @@ assert.strictEqual(
 );
 
 assert.strictEqual(rules.applyDeterministicRules("holy [__]! that was close").text, "holy shit! that was close");
+assert.strictEqual(rules.applyDeterministicRules("good [__]...").text, "good shit...");
+assert.strictEqual(rules.applyDeterministicRules("holy [__]!?").text, "holy shit!?");
+assert.strictEqual(rules.applyDeterministicRules("what the [__]?!").text, "what the fuck?!");
 assert.strictEqual(rules.applyDeterministicRules("I got that [__]").text, "I got that shit");
 assert.strictEqual(rules.applyDeterministicRules("holy [__] it's huge").text, "holy shit it's huge");
 assert.strictEqual(rules.applyDeterministicRules("holy [__] it was huge").replacements.length, 0);
@@ -706,6 +709,10 @@ const exposedBlank = rules.applyDeterministicRules("[\n[music]__] what the [__]"
 assert.deepStrictEqual(exposedBlank.trace.map(({ tokenIndex, textStart, textEnd }) =>
   [tokenIndex, textStart, textEnd]), [[0, 0, 6], [1, 16, 20]]);
 assert.strictEqual(exposedBlank.replacements[0].tokenIndex, 1);
+for (const prefix of ["[unclosed [__]", "[laughter [ __ ]]", "[music] [__]"]) {
+  const result = rules.applyDeterministicRules("intro " + prefix + " and later what the [__] happens", { trace: true });
+  assert.deepStrictEqual(result.replacements.map(x => [x.tokenIndex, x.word]), [[1, "fuck"]]);
+}
 for (const [prefix, word] of [["I’M", "FUCK"], ["I'm", "fuck"]]) {
   const input = prefix + " I [__]".repeat(40) + " x [__] it.";
   assert.strictEqual(rules.applyDeterministicRules(input).replacements.at(-1).word, word);

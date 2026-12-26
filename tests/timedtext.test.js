@@ -168,6 +168,18 @@ const audioPayload = {
 };
 
 const heard = (token) => token.precedingWords.map((word) => word.word ?? `#${word.tokenIndex}`).join(" ");
+for (const prefix of ["[unclosed [__]", "[laughter [ __ ]]", "[music] [__]"]) {
+  const text = "intro " + prefix + " and later what the [__] happens";
+  const body = JSON.stringify({ events: [{ segs: [{ utf8: text }] }] });
+  assert.deepStrictEqual(timedText.collectTimedTextTokens(body, true).map(x => x.deterministicWord), ["", "fuck"]);
+  const patched = JSON.parse(timedText.patchTimedTextBodyWithOverrides(body, [], true));
+  assert.strictEqual(patched.events[0].segs[0].utf8, text.replace("what the [__]", "what the fuck"));
+}
+for (const [text, expected] of [["good [__]...", "good shit..."], ["holy [__]!?", "holy shit!?"]]) {
+  const body = JSON.stringify({ events: [{ segs: [{ utf8: text }] }] });
+  const patched = JSON.parse(timedText.patchTimedTextBodyWithOverrides(body, [], true));
+  assert.strictEqual(patched.events[0].segs[0].utf8, expected);
+}
 const tokens = timedText.collectTimedTextTokens(JSON.stringify(audioPayload));
 const audioData = timedText.collectTimedTextData(JSON.stringify(audioPayload));
 

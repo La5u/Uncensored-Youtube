@@ -479,10 +479,6 @@
       return null;
     }
 
-    if (SENTENCE_END_REGEX.test(value.charAt(end))) {
-      end += 1;
-    }
-
     return {
       start: firstMatch.index,
       end: end,
@@ -521,7 +517,7 @@
   }
 
   function ignoreNonSpeechLabels(text) {
-    return text.replace(/\[(?!\s*__\s*\])[^\]\n]*\]/g, " ");
+    return text.replace(/\[(?!\s*__\s*\])[^\[\]\n]*\]/g, " ");
   }
 
   function phraseContinuesAfterToken(beforeToken) {
@@ -664,6 +660,7 @@
           var tokenStart = matchStart + tokenRange.start;
           var tokenEnd = matchStart + tokenRange.end;
 
+          // Consume one mark here, whether or not the template matched it.
           if (SENTENCE_END_REGEX.test(normalizedText.charAt(tokenEnd))) {
             tokenEnd += 1;
           }
