@@ -65,6 +65,7 @@ const rememberedTracks = [];
 context.UncensoredTimedText = {
   collectTimedTextData(body, rules) {
     analyses.push([body, rules]);
+    if (body === "broken") return { parsed: false, tokens: [], timeline: [] };
     return body === "clean" ? { parsed: true, tokens: [] } : { parsed: true, tokens: [{}] };
   }
 };
@@ -118,6 +119,18 @@ assert.strictEqual(decoderResets, resetsWhileActive + 1);
   assert.strictEqual(rememberedTracks.length, beforeReplacement, "Off defers forwarding track data");
   storageListener({ enabled: { newValue: true }, mode: { newValue: "whisper" } }, "local");
   assert.deepStrictEqual(analyses, [["censored", false]], "reenabling uses the latest track");
+  const beforeBroken = rememberedTracks.length;
+  sendTrack("broken", "lang=en");
+  assert.strictEqual(rememberedTracks.length, beforeBroken);
+  storageListener({ mode: { newValue: "rules" } }, "local");
+  assert.deepStrictEqual(analyses.at(-1), ["censored", true], "a failed replacement cannot poison reanalysis");
+  const beforeTranslation = analyses.length;
+  listeners["uncensored-timedtext"]({ detail: JSON.stringify({
+    body: "censored", trackId: "lang=en&tlang=es", supported: false, videoId: "test"
+  }) });
+  assert.strictEqual(analyses.length, beforeTranslation);
+  assert.strictEqual(rememberedTracks.at(-1)[0].tokens.length, 0, "translation retires the English track");
+  assert.strictEqual(rememberedTracks.at(-1)[1], "lang=en&tlang=es");
   storageListener({ mode: { newValue: null } }, "local");
 
   // Automatic mode: no explicit choice uses the measured mode, changed only at video start.

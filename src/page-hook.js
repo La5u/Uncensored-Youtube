@@ -19,6 +19,9 @@
   var currentCaptionTrackId = "";
   var currentCaptionBody;
   var captionRevision = 0;
+  var captionListeners = new WeakMap();
+  var nextCaptionRequest = 0;
+  var acceptedCaptionRequest = 0;
   var activeVideoId = currentVideoId();
   var navigationPending = false;
   // Counts navigation starts so a response from a superseded navigation is not relabeled.
@@ -116,10 +119,13 @@
         detail.captionRevision !== captionRevision) return;
 
     var key = videoId + ":" + trackId + ":" + detail.tokenIndex;
-    if (detail.word === "" && detail.source === "media") {
+    if (detail.temporary || detail.word === "" && detail.source === "media") {
       audioReplacements.delete(key);
       return;
     }
+    // Patching JSON3 commits the word for every future rendering of this cue.
+    // A provisional guess is useful only in a DOM row we can still update.
+    if (detail.source === "text-model-provisional") return;
     var previous = audioReplacements.get(key);
     if (previous && previous.source === "media" && detail.evidence === "rule" &&
         (detail.source === "deterministic" || detail.source === "context")) {
@@ -127,37 +133,56 @@
     }
 
     var allowed = globalThis.UncensoredRules && globalThis.UncensoredRules.ALLOWED_WORDS;
-    if (!Array.isArray(allowed) || typeof detail.word !== "string" ||
-        allowed.indexOf(detail.word.toLowerCase()) === -1) return;
+    if (!Array.isArray(allowed) || typeof detail.word !== "string") return;
+    // The marker alone is replaced. Its punctuation already lives in the caption.
+    var word = detail.evidence === "rule" ? detail.word.replace(/[.!?]+$/, "") : detail.word;
+    if (allowed.indexOf(word.toLowerCase()) === -1) return;
 
     audioReplacements.set(key, {
       videoId: videoId,
       trackId: trackId,
       tokenIndex: detail.tokenIndex,
-      word: detail.word,
+      word: word,
+      confirmed: detail.confirmed,
       source: detail.source || "unknown",
       evidence: detail.evidence || "none"
     });
   }
 
-  function isTimedTextUrl(input) {
-    var url = new URL(input, location.href);
-    return url.href.indexOf("/api/timedtext") !== -1 && url.searchParams.get("fmt") === "json3";
+  function hasCaptions(body) {
+    if (!body) return false;
+    if (body === currentCaptionBody) return true;
+    var data = safeJson(body);
+    return data && Array.isArray(data.events) && data.events.some(function hasText(event) {
+      return event && Array.isArray(event.segs) && event.segs.some(function spoken(seg) {
+        return seg && typeof seg.utf8 === "string" && /\S/.test(seg.utf8);
+      });
+    });
   }
 
-  function captionTrackId(input) {
-    var url = new URL(input, location.href);
+  function captionTrackId(url) {
     return ["lang", "kind", "name", "tlang", "vssId"].map(function trackPart(name) {
-      return name + "=" + (url.searchParams.get(name) || "");
+      return name + "=" + encodeURIComponent(url.searchParams.get(name) || "");
     }).join("&");
   }
 
-  function timedTextVideoId(input) {
-    return new URL(input, location.href).searchParams.get("v") || currentVideoId();
+  function isSelectedTrack(params) {
+    // YouTube can fetch tracks other than the one on screen. Only reject a
+    // mismatch when the player supplies comparable track identifiers.
+    try {
+      var player = document.querySelector("#movie_player");
+      var track = player && player.getOption && player.getOption("captions", "track");
+      if (track && track.vssId && params.get("vssId") && track.vssId !== params.get("vssId")) return false;
+      if (track && track.languageCode && params.get("lang") &&
+          track.languageCode.toLowerCase() !== params.get("lang").toLowerCase()) return false;
+      if (track && track.translationLanguage && track.translationLanguage.languageCode &&
+          track.translationLanguage.languageCode !== params.get("tlang")) return false;
+    } catch (error) {}
+    return true;
   }
 
-  function notifyTimedText(body, input, videoId) {
-    var trackId = captionTrackId(input);
+  function notifyTimedText(body, url, videoId, supported) {
+    var trackId = captionTrackId(url);
 
     syncVideo(videoId);
     if (trackId !== currentCaptionTrackId || body !== currentCaptionBody) {
@@ -173,6 +198,7 @@
         globalThis.dispatchEvent(new CustomEvent("uncensored-timedtext", {
           detail: JSON.stringify({
             body: body,
+            supported: supported,
             trackId: trackId,
             videoId: videoId,
             captionRevision: revision
@@ -324,6 +350,7 @@
   }
 
   function processSabrResponse(response, responseVideoId, duringNavigation, requestGeneration) {
+    if (response.body === null) return;
     var streamId = nextAudioStreamId;
     nextAudioStreamId += 1;
     var cloned = response.clone();
@@ -343,7 +370,9 @@
         cloned.body.cancel().catch(function ignoreCancelError() {});
         return;
       }
-      processClonedSabrResponse(cloned, streamId, videoId);
+      return processClonedSabrResponse(cloned, streamId, videoId);
+    }).catch(function observationFailed(error) {
+      debugLog("audio observation failed", error && (error.message || String(error)));
     });
   }
 
@@ -371,7 +400,7 @@
       });
     }
 
-    postAudioMessage({ type: "start", streamId: streamId, videoId: videoId }).then(pump);
+    return postAudioMessage({ type: "start", streamId: streamId, videoId: videoId }).then(pump);
   }
 
   function replacementsForCurrentVideo() {
@@ -380,11 +409,15 @@
     var replacements = [];
 
     audioReplacements.forEach(function collectReplacement(replacement, key) {
-      if (key.indexOf(keyPrefix) === 0 && (!/^acoustic-(head|fusion)$/.test(replacement.evidence) || settings.acousticHead) &&
-        (replacement.source === "media" ? settings.whisperEnabled :
-          settings.rulesEnabled && !(settings.whisperEnabled && settings.whisperFirst))) {
-        replacements.push(replacement);
+      if (key.indexOf(keyPrefix) !== 0 ||
+          /^acoustic-(head|fusion)$/.test(replacement.evidence) && !settings.acousticHead) return;
+      if (replacement.source === "media") {
+        if (settings.whisperEnabled) replacements.push(replacement);
+        return;
       }
+      if (!settings.rulesEnabled || settings.whisperEnabled && (settings.whisperFirst ||
+          replacement.source === "context" && !replacement.confirmed)) return;
+      replacements.push(replacement);
     });
     return replacements;
   }
@@ -410,24 +443,40 @@
   }
 
   // Chromium + Firefox: selected-track JSON3 captions arrive through XHR, not Fetch.
-  function uncensoredOpen(method, url) {
-    var timedText = isTimedTextUrl(url);
-    var videoId = timedText ? timedTextVideoId(url) : currentVideoId();
+  function uncensoredOpen(method, input) {
+    var url = new URL(input, location.href);
+    var previous = captionListeners.get(this);
     var result;
 
-    // A reused XHR must not keep the previous request's patched caption body.
+    // Reopening an unfinished XHR can bypass its DONE event.
+    if (previous) {
+      this.removeEventListener("readystatechange", previous);
+      captionListeners.delete(this);
+    }
     delete this.responseText;
     delete this.response;
     result = originalXHROpen.apply(this, arguments);
 
-    if (timedText) {
-      this.addEventListener("readystatechange", function onReadyStateChange() {
+    if (url.pathname === "/api/timedtext" && url.searchParams.get("fmt") === "json3") {
+      var params = url.searchParams;
+      var videoId = params.get("v") || currentVideoId();
+      var request = ++nextCaptionRequest;
+      var generation = navigationGeneration;
+      var listener = function onReadyStateChange() {
         if (this.readyState !== 4) return;
         this.removeEventListener("readystatechange", onReadyStateChange);
-        if ((this.responseType !== "" && this.responseType !== "text") ||
-            typeof this.responseText !== "string" || videoId !== currentVideoId()) return;
+        captionListeners.delete(this);
+        if (generation !== navigationGeneration || request < acceptedCaptionRequest ||
+            !videoId || videoId !== currentVideoId() || this.status < 200 || this.status >= 300 ||
+            (this.responseType !== "" && this.responseType !== "text") ||
+            typeof this.responseText !== "string" || !hasCaptions(this.responseText) ||
+            !isSelectedTrack(params)) return;
 
-        notifyTimedText(this.responseText, url, videoId);
+        acceptedCaptionRequest = request;
+        var language = params.get("tlang") || params.get("lang") || (params.get("vssId") || "").replace(/^[a-z]?\./i, "");
+        var supported = /^en(?:[-_]|$)/i.test(language);
+        notifyTimedText(this.responseText, url, videoId, supported);
+        if (!supported) return;
         var api = globalThis.UncensoredTimedText;
         // A word in the response is permanent, even for a cue hours from now.
         // Leave Whisper-first blanks for the content script to resolve at display.
@@ -448,7 +497,9 @@
           Object.defineProperty(this, "responseText", { value: patchedBody, configurable: true });
           Object.defineProperty(this, "response", { value: patchedBody, configurable: true });
         } catch (error) {}
-      });
+      };
+      captionListeners.set(this, listener);
+      this.addEventListener("readystatechange", listener);
     }
     return result;
   }

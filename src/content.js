@@ -225,19 +225,22 @@
     updateAudioNeeded(analyzeTrack(), true);
   }, function scriptsFailed() { dispatchSettings(); });
 
-  function analyzeTrack() {
+  function analyzeTrack(track) {
+    track = track || rawTrack;
     var timedText = globalThis.UncensoredTimedText;
     var audioInference = globalThis.UncensoredAudioInference;
 
-    if (!rawTrack || rawTrack.rulesEnabled === settings.rulesEnabled ||
+    if (!track || track.rulesEnabled === settings.rulesEnabled ||
         !settings.rulesEnabled && !settings.whisperEnabled ||
         !audioInference || !timedText || !timedText.collectTimedTextData) return;
 
-    var data = timedText.collectTimedTextData(rawTrack.body, settings.rulesEnabled);
-    rawTrack.rulesEnabled = settings.rulesEnabled;
-    if (!data.parsed) return;
-    data.captionRevision = rawTrack.captionRevision;
-    debugLog("captions analyzed", { trackId: rawTrack.trackId, count: data.tokens.length });
+    var data = track.supported === false
+      ? { parsed: true, tokens: [], timeline: [] }
+      : timedText.collectTimedTextData(track.body, settings.rulesEnabled);
+    if (!data.parsed) return null;
+    track.rulesEnabled = settings.rulesEnabled;
+    data.captionRevision = track.captionRevision;
+    debugLog("captions analyzed", { trackId: track.trackId, count: data.tokens.length });
     hasCensoredSlots = data.tokens.length > 0;
     return data;
   }
@@ -250,12 +253,18 @@
       detail = JSON.parse(detail);
       if (detail.videoId && detail.videoId !== currentVideoId()) return;
       syncVideo(detail.videoId || currentVideoId());
-      track = { body: detail.body, trackId: detail.trackId || "", captionRevision: detail.captionRevision };
+      track = { body: detail.body, trackId: detail.trackId || "", captionRevision: detail.captionRevision,
+        supported: detail.supported };
     } catch (error) {}
 
-    if (typeof track.body !== "string") return;
+    if (typeof track.body !== "string" || !track.body) return;
+    if (rawTrack && rawTrack.captionRevision === track.captionRevision &&
+        rawTrack.trackId === track.trackId && rawTrack.body === track.body) return;
+    // Off keeps the latest raw track for later. A failed parse must leave
+    // the previous valid track available for reanalysis on mode changes.
+    var data = analyzeTrack(track);
+    if (data === null) return;
     rawTrack = track;
-    var data = analyzeTrack();
     if (data) updateAudioNeeded(data);
   });
 

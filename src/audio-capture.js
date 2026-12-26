@@ -7,7 +7,7 @@
   // Candidate scoring hears the caption words spoken before the slot.
   var AUDIO_BEFORE_SECONDS = 3;
   var AUDIO_AFTER_SECONDS = 1.5;
-  // Whisper encodes 30 s regardless, so one window serves every slot inside it.
+  // One encoder pass can cover up to 30 s of decoded speech.
   var WINDOW_SECONDS = 30;
   // The player can advertise captions without ever requesting a track. Keep
   // a bounded portion of its compressed prefetch until we know what to decode.
@@ -15,6 +15,7 @@
   var EARLY_AUDIO_BYTES = 8 * 1024 * 1024;
   var EARLY_AUDIO_SEGMENTS = 128;
   var SLOT_GRACE_SECONDS = 1;
+  var MAX_CUE_TAIL_SECONDS = 15;
   var AUDIO_DECODE_TIMEOUT_MS = 15000;
   var WHISPER_RETRY_DELAY_MS = 250;
   var WHISPER_MAX_RETRIES = 1;
@@ -357,11 +358,11 @@
     });
   }
 
-  function earlyAudioRelevant(segment, playheadMs) {
+  function earlyAudioRelevant(segment, playheadMs, tailSeconds) {
     var start = Number.isFinite(segment.startMs) ? segment.startMs : segment.receivedMs;
     var duration = Number.isFinite(segment.durationMs) && segment.durationMs > 0
       ? segment.durationMs : WINDOW_SECONDS * 1000;
-    return start + duration > playheadMs - (AUDIO_BEFORE_SECONDS + SLOT_GRACE_SECONDS) * 1000;
+    return start + duration > playheadMs - (AUDIO_BEFORE_SECONDS + tailSeconds) * 1000;
   }
 
   function timingRank(segment) {
@@ -380,10 +381,11 @@
     // (newest first). Only an accepted packet owns its timestamp.
     earlyAudio.unshift(Number.isFinite(detail.startMs) ? detail : Object.assign({}, detail, { receivedMs: playheadMs }));
     earlyAudio.sort(function byTime(a, b) {
-      return timingRank(a) - timingRank(b) || (a.startMs || 0) - (b.startMs || 0);
+      return timingRank(a) - timingRank(b) || (a.startMs || 0) - (b.startMs || 0) ||
+        (b.durationMs || 0) - (a.durationMs || 0);
     });
     earlyAudio = earlyAudio.filter(function retain(segment) {
-      if (!earlyAudioRelevant(segment, playheadMs) || retainedStarts.has(segment.startMs)) return false;
+      if (!earlyAudioRelevant(segment, playheadMs, MAX_CUE_TAIL_SECONDS) || retainedStarts.has(segment.startMs)) return false;
       var ms = Number.isFinite(segment.durationMs) ? Math.max(0, segment.durationMs) : 0;
       if (bytes + segment.buffer.byteLength > EARLY_AUDIO_BYTES ||
           duration + ms > EARLY_AUDIO_MS || count >= EARLY_AUDIO_SEGMENTS) return false;
@@ -610,6 +612,7 @@
     // A repeat caption request must not bake late audio into a row while
     // the viewer is still seeing the fallback. Publish it on the next seek.
     if (typeof slot.tokenIndex !== "number" || slot.tokenIndex < 0 ||
+        source === "text-model-provisional" || evidence === "pending" ||
         source === "media" && word && displayedRules.has(slot.tokenIndex) ||
         source === "deterministic" && evidence !== "rule") {
       return;
@@ -621,6 +624,9 @@
         word: word,
         source: source,
         evidence: evidence,
+        confirmed: source === "context" && hasCompletedAudioDecision(slot.cacheKey),
+        temporary: textModelState === "failed" && (source === "deterministic" || source === "context") &&
+          !options.whisperFirst,
         videoId: mediaAudio.videoId || currentVideoId(),
         trackId: captionTrackId,
         captionRevision: captionRevision
@@ -691,6 +697,11 @@
   function canUseTextModel() {
     return Boolean(textModelApi() && options.rulesEnabled && !options.whisperFirst &&
       textModelState !== "failed" && runtime && runtime.runtime && runtime.runtime.sendMessage);
+  }
+
+  // A later failure stops new requests, but doesn't invalidate earlier scores.
+  function cachedTextScore(token) {
+    return options.rulesEnabled && !options.whisperFirst && textModelApi() && textModelScores.get(token.cacheKey);
   }
 
   function hasReadyWhisperToken() {
@@ -811,7 +822,7 @@
       var token = captionTokens[i];
       if (!tokenIsCurrent(token) || textModelScores.has(token.cacheKey)) continue;
       // A seek can land late in a long cue while its blank is still on screen.
-      if (token.timeSeconds >= playhead - SLOT_GRACE_SECONDS || token.cueEnd > playhead) {
+      if (!tokenPassed(token, playhead)) {
         if (!bestUpcoming || token.timeSeconds < bestUpcoming.timeSeconds) bestUpcoming = token;
       } else if (!bestEarlier || token.timeSeconds < bestEarlier.timeSeconds) {
         bestEarlier = token;
@@ -856,11 +867,11 @@
   // "Rules first" leaves high-confidence text fills to the text model (or unambiguous
   // rules if unavailable); "Whisper first" checks every slot and lets audio replace it.
   function preferDeterministicRule(token) {
-    if (canUseTextModel()) {
-      var score = textModelScores.get(token.cacheKey);
-      if (!score) return false;
+    var score = cachedTextScore(token);
+    if (score) {
       return Boolean(textModelApi().decideRulesFirstSkip(score, token.deterministicWord, token.deterministicAmbiguous));
     }
+    if (canUseTextModel()) return false;
     return options.rulesEnabled && !options.whisperFirst && token.deterministicWord && !token.deterministicAmbiguous;
   }
 
@@ -879,7 +890,6 @@
     var startTime = retained ? retained.startTime : tokenWindow(group[0]).startTime;
     var pcm = retained ? retained.pcm : readMediaWindow(startTime, tokenWindow(group[group.length - 1]).endTime);
     var acousticHead = options.acousticHead;
-    var useText = acousticHead && canUseTextModel();
     var textAssisted = false;
 
     if (!pcm) return Promise.reject(new Error("Incomplete decoded media audio"));
@@ -890,7 +900,7 @@
     return whisperTranscribe(pcm, candidatesForToken(), "", {
       acousticHead: acousticHead,
       slots: group.map(function slot(token) {
-        var textScore = useText && textModelScores.get(token.cacheKey);
+        var textScore = acousticHead && cachedTextScore(token);
         var textProbs = textScore && textScore.probs ? Array.from(textScore.probs) : undefined;
         textAssisted = textAssisted || Boolean(textProbs);
         return {
@@ -943,7 +953,7 @@
     if (audioWord) {
       rememberResolution(token, audioWord, "media",
         useDecoder ? "candidate-score" : decision.evidence, Boolean(ruleWord));
-    } else if (canUseTextModel() && textModelScores.has(token.cacheKey)) {
+    } else if (cachedTextScore(token)) {
       var textFallback = textModelApi().decideRulesOnly(
         textModelScores.get(token.cacheKey), token.deterministicWord, token.deterministicAmbiguous
       );
@@ -974,8 +984,12 @@
 
   // Slots the viewer has already passed are not scored and their audio is released;
   // they stay pending so seeking back makes them eligible again.
-  function tokenPassed(token) {
-    return token.timeSeconds < playheadSeconds() - SLOT_GRACE_SECONDS;
+  function tokenPassed(token, playhead) {
+    if (playhead === undefined) playhead = playheadSeconds();
+    // A rolling cue may still be visible on a late seek. Bound bogus durations
+    // so an old cue can't hold an entire video's audio or starve new slots.
+    return token.timeSeconds < playhead - SLOT_GRACE_SECONDS &&
+      !(token.cueEnd > playhead && token.timeSeconds + MAX_CUE_TAIL_SECONDS > playhead);
   }
 
   // Audio is needed for the 30 s before an unresolved upcoming slot, so it can share
@@ -1123,13 +1137,13 @@
       var key = token.cacheKey;
       var decision = audioDecisions.get(key);
       var pending = pendingTokens.get(key);
-      var textScore = useText ? textModelScores.get(key) : null;
+      var textScore = cachedTextScore(token);
 
       token.navigationGeneration = navigationGeneration;
       token.captionGeneration = captionGeneration;
       token.contextWord = options.rulesEnabled ? contextWordForToken(token) : "";
 
-      if (useText) {
+      if (useText || textScore) {
         if (textScore) {
           applyTextModelDecision(token, textScore);
         } else {
@@ -1140,7 +1154,7 @@
       } else if (options.rulesEnabled && token.deterministicWord && (!options.whisperEnabled || !token.deterministicAmbiguous)) {
         rememberResolution(token, token.deterministicWord, "deterministic", textModelState === "failed" ? "rule" : undefined);
       } else if (token.contextWord) {
-        rememberResolution(token, token.contextWord, "context", "rule");
+        rememberResolution(token, token.contextWord, "context", options.whisperEnabled ? "pending" : "rule");
       }
 
       if (!shouldResolveWithWhisper(token)) {
@@ -1221,7 +1235,7 @@
       lastPatchedCaptionText = "";
     } else {
       retireChangedTokens(captionTokens);
-      if (contextChanged && canUseTextModel()) {
+      if (contextChanged && options.rulesEnabled && !options.whisperFirst) {
         audioDecisions.forEach(function discardContextScore(decision, key) {
           if (decision.textAssisted) audioDecisions.delete(key);
         });
@@ -1245,8 +1259,12 @@
     earlyAudio = [];
     if (pendingTokens.size && buffered.length) {
       var playheadMs = playheadSeconds() * 1000;
+      var tail = SLOT_GRACE_SECONDS;
+      pendingTokens.forEach(function noteVisibleSlot(token) {
+        if (!tokenPassed(token, playheadMs / 1000)) tail = Math.max(tail, playheadMs / 1000 - token.timeSeconds);
+      });
       buffered.forEach(function replay(segment) {
-        if (earlyAudioRelevant(segment, playheadMs)) setSabrAudioData(segment);
+        if (earlyAudioRelevant(segment, playheadMs, tail)) setSabrAudioData(segment);
       });
     }
     if (pendingTokens.size || resolvedTokens.size || canUseTextModel() && captionTokens.length) {
@@ -1557,6 +1575,9 @@
   function captionSeekFinished() {
     if (textModelState === "failed" && options.rulesEnabled && !options.whisperFirst) {
       textModelState = "idle";
+      resolvedTokens.forEach(function dropTemporaryRule(answer, key) {
+        if (answer.source === "deterministic" || answer.source === "context") resolvedTokens.delete(key);
+      });
       rememberTimedTextTokens(captionTokens);
     }
     scheduleVisibleCaptionResolution();

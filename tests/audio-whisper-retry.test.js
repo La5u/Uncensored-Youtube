@@ -676,6 +676,108 @@ test("Scoring failure unblocks every pending Whisper slot and uses deterministic
   assert.strictEqual(JSON.parse(h.posted.at(-1).uncensoredWhisperResolution).source, "text-model");
 });
 
+test("A later text failure preserves earlier per-slot eligibility, probabilities and fallback", async () => {
+  for (const word of ["shit", ""]) {
+    const h = makeHarness([done => done({ decision: { decisions: [{
+      word, evidence: word ? "candidate-score" : "none", head: { word: "shit", p: 0.1 }
+    }] } })]);
+    const raw = "what the [__]";
+    let scores = 0, decodes = 0;
+    h.textWorker((data, done) => done(++scores === 1
+      ? { word: "shit", p: 0.4, probs: new Float32Array(65) } : { error: "lost worker" }));
+    h.context.AudioContext = class {
+      async decodeAudioData() {
+        decodes++;
+        return { duration: 3, sampleRate: 16000, length: 48000, numberOfChannels: 1,
+          getChannelData() { return new Float32Array(48000); } };
+      }
+    };
+    const track = { tokens: [{ ...h.token(0), context: raw, deterministicWord: "fuck" }, h.token(1, 1, 55)],
+      timeline: [timedCue(raw, 0, 3), timedCue("say [__] now", 54, 60, 1)] };
+    h.audio.setOptions({ rulesEnabled: true, whisperEnabled: true }, track, "a");
+    await h.advance(0);
+    assert.strictEqual(scores, 3);
+    h.audio.rememberTimedTextData(track, "a");
+    await h.audio.setSabrAudioData({ buffer: new ArrayBuffer(16), startMs: 0, durationMs: 3000 });
+    await h.advance(0);
+    assert.strictEqual(decodes, 1);
+    assert.strictEqual(h.messages.find(m => m.type === "transcribe").data.options.slots[0].textProbs.length, 65);
+    assert.deepStrictEqual(Array.from(h.audio.pendingTokenValues(), t => [t.tokenIndex, t.textModelPending]), [[1, false]]);
+    assert.strictEqual(h.renderCaption(raw), word ? "what the shit" : raw);
+  }
+});
+
+test("Seek recovery clears temporary rule fills even when the new score abstains", async () => {
+  const h = makeHarness([]);
+  const raw = "what the [__]";
+  h.textWorker((data, done) => done({ error: "worker unavailable" }));
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false }, {
+    tokens: [{ ...h.token(0), context: raw, deterministicWord: "fuck" }],
+    timeline: [timedCue(raw, 0, 3)]
+  }, "a");
+  await h.advance(0);
+  assert.strictEqual(h.renderCaption(raw), "what the fuck");
+  assert.strictEqual(JSON.parse(h.posted[0].uncensoredWhisperResolution).temporary, true);
+  h.textWorker((data, done) => done({ word: "shit", p: 0.4 }));
+  h.listeners.seeking();
+  h.listeners.seeked();
+  await h.advance(0);
+  assert.strictEqual(h.segments[0].textContent, raw);
+  assert.strictEqual(h.renderCaption(raw), raw);
+});
+
+test("Late arrivals and seeks use the lifetime of a visible cue and bound malformed tails", async () => {
+  for (const [time, end, expected] of [[1.8, 1.5, 1], [6, 9, 1], [9, 9, 0], [20, 20000, 0]]) {
+    const h = makeHarness([done => done({ decision: { decisions: [{ word: "shit", evidence: "candidate-score" }] } })]);
+    h.context.AudioContext = class {
+      async decodeAudioData() {
+        return { duration: 3, sampleRate: 16000, length: 48000, numberOfChannels: 1,
+          getChannelData() { return new Float32Array(48000); } };
+      }
+    };
+    h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true });
+    h.video.currentTime = time;
+    const packet = () => h.audio.setSabrAudioData({ buffer: new ArrayBuffer(1), startMs: 0, durationMs: 3000 });
+    await packet();
+    const raw = "say [__] now";
+    h.audio.rememberTimedTextData(h.context.UncensoredTimedText.collectTimedTextData(JSON.stringify({
+      events: [{ tStartMs: 0, dDurationMs: end * 1000, segs: [{ utf8: raw, tOffsetMs: 1000 }] }]
+    }), false), "a");
+    await h.audio.setSabrAudioData(null);
+    await h.advance(0);
+    const runs = () => h.messages.filter(m => m.type === "transcribe").length;
+    assert.strictEqual(runs(), expected, "initial playhead " + time);
+    if (!expected) {
+      await packet();
+      await h.advance(0);
+      assert.strictEqual(runs(), 0, "expired cues skip newly arriving audio too");
+      h.video.currentTime = 3;
+      h.listeners.seeking();
+      h.listeners.seeked();
+      await packet();
+      await h.advance(0);
+    }
+    assert.strictEqual(runs(), 1);
+    assert.strictEqual(h.renderCaption(raw), "say shit now");
+  }
+});
+
+test("Context guesses stay local until an audio abstention confirms the fallback", async () => {
+  let reply;
+  const h = makeHarness([done => { reply = done; }]);
+  h.context.UncensoredRules.applyDeterministicRules = () => ({ replacements: [{ word: "fuck" }] });
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: true });
+  h.addAudio();
+  const raw = "say [__] now";
+  h.audio.rememberTimedTextData({ tokens: [h.token(0)], timeline: [timedCue(raw, 0, 3)] }, "a");
+  await h.advance(0);
+  assert.strictEqual(h.renderCaption(raw), "say fuck now");
+  assert.strictEqual(h.posted.length, 0);
+  reply({ decision: { decisions: [{ word: "", evidence: "none" }] } });
+  await h.advance(0);
+  assert.strictEqual(JSON.parse(h.posted[0].uncensoredWhisperResolution).confirmed, true);
+});
+
 test("Provisional text-model fill is replaced on the same DOM node by Whisper", async () => {
   let reply;
   const h = makeHarness([(callback) => { reply = callback; }]);
@@ -691,10 +793,12 @@ test("Provisional text-model fill is replaced on the same DOM node by Whisper", 
   }, "track-a", "video-a");
   await h.advance(0);
   assert.strictEqual(segment.textContent, "piece of shit now");
+  assert.strictEqual(h.posted.length, 0, "the page response must not contain provisional text");
   assert.ok(reply);
   reply({ decision: { decisions: [{ word: "fuck", evidence: "candidate-score", head: { word: "fuck", p: 0.96 } }] } });
   await h.advance(0);
   assert.strictEqual(segment.textContent, "piece of fuck now");
+  assert.strictEqual(JSON.parse(h.posted[0].uncensoredWhisperResolution).word, "fuck");
 });
 
 test("Same-track edit to a later cue invalidates shipped text-model score and retires in-flight Whisper", async () => {

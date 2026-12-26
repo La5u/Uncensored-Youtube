@@ -5,6 +5,7 @@ const vm = require("vm");
 
 class FakeXHR {
   constructor() {
+    this.status = 200;
     this.readyState = 0;
     this.responseType = "";
     this.body = "";
@@ -173,7 +174,8 @@ const alternateTrack = new FakeXHR();
 alternateTrack.open("GET", captionUrl + "&name=English&tlang=es&vssId=.es");
 alternateTrack.finish('{"events":[{"segs":[{"utf8":"[__]"}]}]}');
 assert.notStrictEqual(timedTextDetails.at(-1).trackId, firstTrack);
-assert.strictEqual(patchOverrides.at(-1).length, 0);
+assert.strictEqual(timedTextDetails.at(-1).supported, false);
+assert.strictEqual(alternateTrack.responseText, alternateTrack.body);
 
 context.dispatchEvent(new context.CustomEvent("uncensored-settings", {
   detail: JSON.stringify({ rulesEnabled: true, whisperEnabled: true, videoId: "test" })
@@ -258,6 +260,11 @@ setCaptionModeWithTextModel(true, true, false);
 assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), unambiguous,
   "switching from Rules-only to Rules-first drops stale text-model override");
 publishCaptionWord("fuck", "text-model-provisional", "text-model");
+assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), unambiguous,
+  "a reload between provisional text and final audio leaves the marker available");
+publishCaptionWord("fuck", "context", "rule");
+assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), unambiguous,
+  "unconfirmed context also waits for audio");
 publishCaptionWord("shit", "media", "acoustic-fusion");
 assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), "what the shit");
 setCaptionModeWithTextModel(false, true, false);
@@ -315,6 +322,68 @@ pendingCaptions.forEach((callback) => callback());
 assert.deepStrictEqual(timedTextDetails.slice(captionCount).map(({ body }) =>
   JSON.parse(body).events[0].segs[0].utf8), [split]);
 
+setCaptionModeWithTextModel(true, true, false);
+reloadCaption("stable", question);
+const stable = timedTextDetails.at(-1);
+publishCaptionWord("shit", "media", "candidate-score");
+for (const [status, body] of [[0, ""], [429, stable.body], [500, "<html>"], [200, ""],
+  [200, "bad json"], [200, "{}"], [200, '{"events":[]}'], [200, '{"events":[{"id":1}]}']]) {
+  const failed = new FakeXHR();
+  failed.open("GET", captionUrl + "&name=failed");
+  failed.status = status;
+  const count = timedTextDetails.length;
+  failed.finish(body);
+  assert.strictEqual(failed.responseText, body);
+  assert.strictEqual(timedTextDetails.length, count, "failed replacement is not announced");
+  assert.strictEqual(reloadCaption("stable", question), "what the shit?");
+  assert.strictEqual(timedTextDetails.at(-1).captionRevision, stable.captionRevision);
+}
+publishCaptionWord("fuck", "media", "candidate-score", stable);
+assert.strictEqual(reloadCaption("stable", question), "what the fuck?");
+const slow = new FakeXHR();
+slow.open("GET", captionUrl + "&name=older");
+reloadCaption("clean", "no blanks");
+const clean = timedTextDetails.at(-1);
+assert.ok(clean.captionRevision > stable.captionRevision);
+slow.finish(stable.body);
+assert.strictEqual(slow.responseText, stable.body);
+assert.strictEqual(timedTextDetails.at(-1), clean, "an older request cannot replace a newer valid track");
+assert.strictEqual(reloadCaption("stable", question), question, "a valid clean track retired the old answers");
+
+const reused = new FakeXHR();
+reused.open("GET", captionUrl + "&name=abandoned");
+reused.open("GET", "/other");
+const beforeReopen = timedTextDetails.length;
+reused.finish(stable.body);
+assert.strictEqual(timedTextDetails.length, beforeReopen);
+assert.strictEqual(reused.listeners.size, 0);
+
+function requestLanguage(query) {
+  const req = new FakeXHR();
+  req.open("GET", captionUrl.replace("lang=en", query));
+  req.finish(stable.body);
+  return JSON.parse(req.responseText).events[0].segs[0].utf8;
+}
+for (const language of ["lang=en&tlang=es", "lang=es", "lang=en-US", "lang=fr&tlang=en-GB"]) {
+  assert.strictEqual(requestLanguage(language), question);
+  publishCaptionWord("shit", "media", "candidate-score");
+  assert.strictEqual(requestLanguage(language), language.endsWith("es") ? question : "what the shit?", language);
+}
+context.document.querySelector = () => ({ getOption: () => ({ languageCode: "en", vssId: "a.en" }) });
+const selected = timedTextDetails.at(-1);
+requestLanguage("lang=en&vssId=.en");
+assert.strictEqual(timedTextDetails.at(-1), selected, "ignore a different track when the player identifies its selection");
+context.document.querySelector = () => null;
+setCaptionModeWithTextModel(true, false, false);
+for (const punctuation of ["", "?", "..."]) {
+  const raw = unambiguous + punctuation;
+  reloadCaption("fallback", raw);
+  publishCaptionWord("fuck" + punctuation, "deterministic", "rule");
+  assert.strictEqual(reloadCaption("fallback", raw), "what the fuck" + punctuation, "preserve terminal punctuation once");
+}
+publishCaptionWord("invalid!", "deterministic", "rule");
+assert.strictEqual(reloadCaption("fallback", unambiguous + "..."), "what the fuck...");
+
 context.UncensoredTimedText = mockTimedText;
 
 // Reopening a patched XHR restores native responses for the next request.
@@ -329,7 +398,14 @@ plain.finish("plain response");
 assert.strictEqual(plain.responseText, "plain response");
 
 (async function testTransparentFetchObservation() {
+  context.dispatchEvent(new context.CustomEvent("uncensored-settings", {
+    detail: JSON.stringify({ whisperEnabled: true, audioEnabled: true, videoId: "test" })
+  }));
+  const mediaUrl = "https://rr1.googlevideo.com/videoplayback?sabr=1";
+  let clonedEmpty = false;
   for (const response of [
+    { url: mediaUrl, body: null, clone() { clonedEmpty = true; return this; } },
+    { url: mediaUrl, clone() { return { body: { getReader() { throw new Error("locked"); } } }; } },
     new Response("synthetic response"),
     { get url() { throw new Error("url unavailable"); } },
     {
@@ -341,6 +417,8 @@ assert.strictEqual(plain.responseText, "plain response");
     assert.strictEqual(await context.fetch("/youtubei/v1/browse"), response,
       "observation errors must not replace or reject a successful response");
   }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.strictEqual(clonedEmpty, false);
 
   const networkError = new Error("network failed");
   fetchResult = Promise.reject(networkError);
