@@ -279,25 +279,48 @@
   }
 
   function addSpokenContext(tokens, spoken) {
-    var censored = spoken.filter(function isCensored(piece) { return piece.censored; });
-
-    censored.forEach(function numberBlank(piece, index) { piece.tokenIndex = tokens[index] && tokens[index].tokenIndex; });
+    if (!tokens.length) return;
+    // Overlapping cues can go backwards in time. Prefix maxima let us skip
+    // only words known to be too old, without reordering the transcript.
+    var latest = new Float64Array(spoken.length);
+    var slots = [];
+    var maxTime = -Infinity;
+    spoken.forEach(function indexWord(piece, index) {
+      if (piece.time > maxTime) maxTime = piece.time;
+      latest[index] = maxTime;
+      if (piece.censored) {
+        var token = tokens[slots.length];
+        piece.tokenIndex = token && token.tokenIndex;
+        slots.push(index);
+      }
+    });
 
     tokens.forEach(function addContext(token, index) {
-      var slot = spoken.indexOf(censored[index]);
-      var next = slot < 0 ? null : spoken.slice(slot + 1).find(function spokenWord(piece) {
-        return piece.censored || piece.word.charAt(0) !== "[";
-      });
-
+      token.precedingWords = [];
+      token.nextWord = "";
+      var slot = slots[index];
+      if (slot === undefined) return;
+      var start = token.timeSeconds - PRECEDING_SECONDS;
+      var low = 0, high = slot;
+      while (low < high) {
+        var mid = (low + high) >>> 1;
+        if (latest[mid] < start) low = mid + 1;
+        else high = mid;
+      }
       // Earlier blanks keep their token index so the scorer can insert its own decisions.
-      token.precedingWords = slot < 0 ? [] : spoken.slice(0, slot).filter(function heardBefore(piece) {
-        return piece.time >= token.timeSeconds - PRECEDING_SECONDS;
-      }).map(function timedWord(piece) {
-        return piece.censored
+      for (var i = low; i < slot; i += 1) {
+        var piece = spoken[i];
+        if (piece.time >= start) token.precedingWords.push(piece.censored
           ? { tokenIndex: piece.tokenIndex, time: piece.time }
-          : { word: piece.word, time: piece.time };
-      });
-      token.nextWord = next && !next.censored && next.time <= token.timeSeconds + NEXT_WORD_SECONDS ? next.word : "";
+          : { word: piece.word, time: piece.time });
+      }
+      for (var j = slot + 1; j < spoken.length; j += 1) {
+        var next = spoken[j];
+        if (next.censored) break;
+        if (next.word.charAt(0) === "[") continue;
+        if (next.time <= token.timeSeconds + NEXT_WORD_SECONDS) token.nextWord = next.word;
+        break;
+      }
     });
   }
 

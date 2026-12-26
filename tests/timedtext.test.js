@@ -355,6 +355,18 @@ assert.deepStrictEqual(multiTokens.map((token) => [heard(token), token.nextWord]
   ["oh", "oh"], ["oh #0 oh", "oh"], ["oh #0 oh #1 oh", ""]
 ]);
 
+// Keep transcript order across overlapping rows, but test each timestamp.
+const overlapping = timedText.collectTimedTextTokens(JSON.stringify({
+  events: [[9999, "old"], [10000, "edge"], [11000, "[__]"], [8000, "older"],
+    [30000, "recent"], [40000, "[__]"], [41000, "[music]"], [42000, "next"],
+    [43000, "[__]"], [45001, "late"]].map(([tStartMs, utf8]) => ({
+    tStartMs, segs: [{ utf8, tOffsetMs: 0 }]
+  }))
+}), false);
+assert.deepStrictEqual(overlapping.map(token => [heard(token), token.nextWord]), [
+  ["old edge", "older"], ["edge #0 recent", "next"], ["recent #1 [music] next", ""]
+]);
+
 // A blank right before another blank has no known next word.
 const adjacentTokens = timedText.collectTimedTextTokens(JSON.stringify({
   events: [{ segs: [{ utf8: "say [__] [__] now" }] }]
