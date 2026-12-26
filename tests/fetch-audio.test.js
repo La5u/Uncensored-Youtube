@@ -197,11 +197,15 @@ const { runQueue, lockedFetch, sections, config, fetchOne } = require("../tools/
           `if(args.includes('--dump-single-json')) console.log(JSON.stringify({id:'${id}',duration:${duration},filesize:${filesize}}));\n` +
           `else if(args.includes('--download-sections')) fs.copyFileSync(${JSON.stringify(sectionRef)}, out.replace('%(section_start)d','0').replace('%(section_end)d','20').replace('%(ext)s','webm'));\n` +
           `else ${wholeBody};\n`, { mode: 0o755 });
-        const wholeRun = (extra = {}) => {
+        // The small test track must exercise both sides of the 5 GB reserve
+        // even on CI tmpfs volumes that are smaller than the reserve.
+        const capacity = path.join(dir, "capacity.cjs");
+        const wholeRun = (extra = {}, available = 6e9) => {
           for (const name of fs.readdirSync(audio)) if (name.startsWith(`${id}.`)) fs.rmSync(path.join(audio, name));
           fs.rmSync(log, { force: true });
-          const run = spawnSync(process.execPath, [path.resolve(__dirname, "../tools/fetch-heldout-audio.js"), "--one-id", id],
-            { env: { ...env, FETCH_AUDIO_METHOD: "", FETCH_AUDIO_WHOLE_MAX_MB: "1", ...extra }, encoding: "utf8", timeout: 15000 }); // small cap: free-space check needs cap + 5 GB
+          fs.writeFileSync(capacity, `require("fs").statfsSync = () => ({ bavail: ${available}, bsize: 1 });`);
+          const run = spawnSync(process.execPath, ["--require", capacity, path.resolve(__dirname, "../tools/fetch-heldout-audio.js"), "--one-id", id],
+            { env: { ...env, FETCH_AUDIO_METHOD: "", FETCH_AUDIO_WHOLE_MAX_MB: "1", ...extra }, encoding: "utf8", timeout: 15000 });
           return { ...run, calls: fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) };
         };
         mock(1000, "fs.copyFileSync(ref, out)");
@@ -214,6 +218,10 @@ const { runQueue, lockedFetch, sections, config, fetchOne } = require("../tools/
         assert.strictEqual(hasAudio(audio, id, [[0, 35]]), true);
         assert.match(spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name,channels", "-of", "csv=p=0", clip],
           { encoding: "utf8" }).stdout.trim(), /^opus,1$/, "clips are cut straight into the compacted form");
+        result = wholeRun({}, 5e9);
+        assert.strictEqual(result.status, 10, result.stdout + result.stderr);
+        assert.match(result.stderr, /low disk space/);
+        assert.deepStrictEqual(result.calls.map(args => args.includes("--download-sections")), [false, true]);
         // Reusing the fetched metadata: no second page extraction for the whole track.
         result = wholeRun({ FETCH_AUDIO_REUSE_INFO: "1" });
         assert.strictEqual(result.status, 10, result.stdout + result.stderr);
