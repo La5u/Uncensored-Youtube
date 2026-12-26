@@ -112,6 +112,7 @@
   }
 
   var SOT = [50257, 50362]; // <|startoftranscript|><|notimestamps|>
+  var MAX_TARGET_POSITIONS = 448;
   var PAD = 50256;
   // Calibrated 2026-09-24 on development audio: fill only
   // when the best candidate's log probability after the caption prefix is ≥ -4.
@@ -212,21 +213,34 @@
     };
     var prefix = String(options && options.prefix || "").trim();
     var nextWord = normalizeText(options && options.nextWord || "").split(" ")[0] || "";
-    var prefixIds = SOT.concat(prefix ? encode(" " + prefix) : []);
+    var body = prefix ? encode(" " + prefix) : [];
     var nextIds = nextWord ? encode(" " + nextWord) : [];
-    var prefixTensor = new transformers.Tensor("int64", BigInt64Array.from(prefixIds.map(BigInt)), [1, prefixIds.length]);
+    var limit = model.config && model.config.max_target_positions || MAX_TARGET_POSITIONS;
+    var budget = Math.min(limit, MAX_TARGET_POSITIONS) - SOT.length;
     var pre;
-    try {
+    var vocab;
+
+    async function prefill(tokens) {
+      var prefixIds = SOT.concat(tokens);
+      var prefixTensor = new transformers.Tensor("int64", BigInt64Array.from(prefixIds.map(BigInt)), [1, prefixIds.length]);
       try {
         pre = await model({ encoder_outputs: hidden, decoder_input_ids: prefixTensor });
       } finally {
         prefixTensor.dispose();
       }
-      var vocab = pre.logits.dims[2];
-      var first = logProbs(pre.logits.data, (prefixIds.length - 1) * vocab, vocab);
+      vocab = pre.logits.dims[2];
+      return logProbs(pre.logits.data, (prefixIds.length - 1) * vocab, vocab);
+    }
+
+    try {
+      // Keep a valid prefill intact: a longer variant may be pruned before any cached steps.
+      var first = body.length <= budget ? await prefill(body) : null;
+      var variants = [];
+      var maxSteps = 0;
       var scores = Object.create(null);
       // A variant's first token bounds its score. Keep variants within 2 of the gate
       // because capitalised and lower-case variants are summed per word.
+      var minFirst = MIN_LOG_PROB - 2;
       var live = [];
       var prunedMax = -Infinity;
       var start;
@@ -234,11 +248,33 @@
 
       candidates.forEach(function addVariants(word) {
         [word, word.charAt(0).toUpperCase() + word.slice(1)].forEach(function addVariant(form, index) {
-          var ids = encode(" " + form);
           if (index && form === word) return;
-          if (first(ids[0]) >= MIN_LOG_PROB - 2) live.push({ word: word, ids: ids.concat(nextIds), length: ids.length });
-          else prunedMax = Math.max(prunedMax, first(ids[0]));
+          var ids = encode(" " + form);
+          // Prefill predicts token one. Only complete candidates can be decoded.
+          var steps = ids.length - 1;
+          if (steps <= budget) maxSteps = Math.max(maxSteps, steps);
+          variants.push({ word: word, ids: ids, length: ids.length });
         });
+      });
+
+      if (!first || variants.some(function overflows(item) {
+        return body.length + item.length - 1 + nextIds.length > budget && first(item.ids[0]) >= minFirst;
+      })) {
+        if (pre) disposeAll(Object.values(pre), [hidden]);
+        pre = null;
+        first = null;
+        // Trimming can change which variants survive, so reserve for all of them.
+        nextIds = nextIds.slice(0, budget - maxSteps);
+        var keep = budget - maxSteps - nextIds.length;
+        first = await prefill(body.slice(Math.max(0, body.length - keep)));
+      }
+
+      variants.forEach(function prune(item) {
+        var logp = first(item.ids[0]);
+        if (logp >= minFirst && item.length - 1 <= budget) {
+          item.ids = item.ids.concat(nextIds);
+          live.push(item);
+        } else prunedMax = Math.max(prunedMax, logp);
       });
 
       for (start = 0; start < live.length; start += BATCH) {

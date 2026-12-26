@@ -32,7 +32,7 @@ const transformers = {
   Tensor,
   cat: (list) => {
     list.forEach((tensor) => tensor.assertAlive());
-    return new Tensor("float32", [], [list.length]);
+    return new Tensor("float32", [], [list.length, ...list[0].dims.slice(1)]);
   }
 };
 
@@ -56,21 +56,24 @@ function fakeAsr(first, next, options = {}) {
     }));
     return data;
   };
-  const cache = (cross) => ({
-    "present.0.decoder.key": new Tensor("float32", [], [1]),
+  const cache = (positions, cross) => ({
+    "present.0.decoder.key": new Tensor("float32", [], [1, 1, positions, 1]),
     "present.0.encoder.key": cross || new Tensor("float32", [], [1])
   });
   const model = async ({ encoder_outputs: hidden, decoder_input_ids: ids, past_key_values: past }) => {
     hidden.assertAlive();
     ids.assertAlive();
     Object.values(past || {}).forEach((tensor) => tensor.assertAlive());
+    const positions = (past ? past["past_key_values.0.decoder.key"].dims[2] : 0) + ids.dims[1];
+    const limit = model.config?.max_target_positions ?? 448;
+    assert.ok(positions <= limit, `decoder overflow at position count ${positions}`);
     if (!past) {
       asr.prefills += 1;
       if (options.fail === "prefill" || options.fail === "second-slot" && asr.prefills === 2) throw new Error(options.fail);
       const length = ids.dims[1];
       const rows = Array(length).fill(null);
       rows[length - 1] = typeof first === "function" ? first(ids) : first;
-      const out = { logits: new Tensor("float32", logits(rows), [1, length, VOCAB.length]), ...cache() };
+      const out = { logits: new Tensor("float32", logits(rows), [1, length, VOCAB.length]), ...cache(positions) };
       if (options.fail === "prefill-output") {
         Object.defineProperty(out.logits, "data", { get() { throw new Error(options.fail); } });
       }
@@ -80,7 +83,7 @@ function fakeAsr(first, next, options = {}) {
     if (options.fail === `decoder-${asr.steps}`) throw new Error(options.fail);
     const rows = Array.from(ids.data, (token) => next[VOCAB[Number(token)]]);
     const cross = options.borrowCross ? new Tensor(past["past_key_values.0.encoder.key"].ort_tensor) : null;
-    const out = { logits: new Tensor("float32", logits(rows), [rows.length, 1, VOCAB.length]), ...cache(cross) };
+    const out = { logits: new Tensor("float32", logits(rows), [rows.length, 1, VOCAB.length]), ...cache(positions, cross) };
     if (options.fail === "step-output") {
       // A scoring failure after the decoder resolves still owns its outputs.
       Object.defineProperty(out.logits, "data", { get() { throw new Error(options.fail); } });
@@ -149,6 +152,56 @@ const CANDIDATES = ["fuck", "fucking", "shit", "motherfucker", "motherfucking"];
     " mother": { fucker: 0.9, "fucking#": 0.05 }
   }, CANDIDATES, { prefix: "you" });
   assert.strictEqual(decision.word, "motherfucker");
+
+  // The longer capitalised variant and two-token lookahead need three cached
+  // steps. The prefill already predicts the first token.
+  const tail = "so ".repeat(439) + "motherfucker what the";
+  const continuation = async (prefix) => {
+    const asr = fakeAsr((ids) => {
+      // The untrimmed prefill can fit while its live continuation cannot.
+      if (ids.dims[1] === 448) return { " fucking": 1 };
+      assert.deepStrictEqual(Array.from(ids.data, Number),
+        [50257, 50362, ...Array(439).fill(id(" so")), id(" mother"), id("fucker"), id(" what"), id(" the")]);
+      return { " Fuck": 0.8, " fucking": 0.2 };
+    }, {
+      " Fuck": { "fucking#": 0.75, " so": 0.25 },
+      "fucking#": { " mother": 0.5, " you": 0.5 },
+      " fucking": { " mother": 1 },
+      " mother": { fucker: 0.25, " so": 0.75 }
+    });
+    const encode = asr.tokenizer.encode;
+    asr.tokenizer.encode = (text) => text === " Fucking" ? [id(" Fuck"), id("fucking#")] : encode(text);
+    const [result] = await whisper.scoreSlots(transformers, asr, new Float32Array(1), ["fucking"],
+      [{ prefix, nextWord: "motherfucker" }]);
+    assert.strictEqual(asr.steps, 3);
+    assert.strictEqual(result.word, "fucking");
+    near(result.score, Math.log(0.8));
+    near(result.scores[0].withNext, Math.log(0.125));
+    return result;
+  };
+  const exactFit = await continuation(tail);
+  assert.deepStrictEqual(await continuation("you you you " + tail), exactFit);
+  assert.deepStrictEqual(await continuation("you ".repeat(500) + tail), exactFit);
+
+  // A pruned multi-token variant costs no positions. Keep the full valid prefix.
+  const boundary = await score((ids) => {
+    assert.strictEqual(ids.dims[1], 448);
+    return { " shit": 1 };
+  }, {}, CANDIDATES, { prefix: "so ".repeat(446) });
+  assert.deepStrictEqual(boundary, await score({ " shit": 1 }, {}, CANDIDATES, {}));
+
+  // With only two cached positions available, keep the full candidate and
+  // the first lookahead token, leaving no room for left context.
+  const tiny = fakeAsr((ids) => {
+    assert.deepStrictEqual(Array.from(ids.data, Number), [50257, 50362]);
+    return { " mother": 0.5, " so": 0.5 };
+  }, { " mother": { fucker: 1 }, fucker: { " mother": 0.25, " so": 0.75 } });
+  tiny.model.config = { max_target_positions: 4 };
+  const [limited] = await whisper.scoreSlots(transformers, tiny, new Float32Array(1), ["motherfucker"],
+    [{ prefix: "what the you", nextWord: "motherfucking" }]);
+  assert.strictEqual(tiny.steps, 2);
+  assert.strictEqual(limited.word, "motherfucker");
+  near(limited.scores[0].withNext, Math.log(0.25));
 
   // Lower-case and capitalised variants are summed per word.
   decision = await score({ " shit": 0.01, " Shit": 0.01, " so": 0.98 }, {}, CANDIDATES, {});
