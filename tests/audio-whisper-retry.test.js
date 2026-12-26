@@ -122,13 +122,16 @@ function makeHarness(responses, browser = false) {
       { tokens, timeline: [] }, trackId, videoId
     );
   }
+  function notifyCaptionMutation() {
+    if (captionMutation) captionMutation([{ target: { nodeType: 1, closest: () => true } }]);
+  }
   function renderCaption(textContent) {
     segments.splice(0, segments.length, { textContent });
-    if (captionMutation) captionMutation([{ target: { nodeType: 1, closest: () => true } }]);
+    notifyCaptionMutation();
     return segments[0].textContent;
   }
   return { context, messages, posted, listeners, advance, start, token, addAudio, video, segments, textWorker,
-    renderCaption, audio: context.UncensoredAudioInference };
+    renderCaption, notifyCaptionMutation, audio: context.UncensoredAudioInference };
 }
 
 function timedCue(text, startTime, endTime, firstTokenIndex = 0) {
@@ -374,7 +377,7 @@ test("Overlapping cues display only the positions where all active audio answers
   }, "track-a");
   assert.strictEqual(h.segments[0].textContent, raw, "unconfirmed rules do not pin either cue");
   await h.advance(0);
-  assert.strictEqual(h.segments[0].textContent, "say shit and [__] now");
+  assert.strictEqual(h.segments[0].textContent, raw.replace("[__]", "shit"), "only the first slot agrees");
   h.video.currentTime = 3.5;
   assert.strictEqual(h.renderCaption(raw), "say shit and shit now", "one active cue now");
 });
@@ -470,6 +473,29 @@ test("A rendered marker spanning elements is replaced once, preserving its neigh
     assert.strictEqual(h.segments[1].textContent, "fuck");
     h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true });
     assert.deepStrictEqual(h.segments.map(n => n.textContent), raw, "mode switch restores individual pieces");
+  }
+});
+
+test("Seeking past an old row and partial rerenders never restore broken marker fragments", () => {
+  for (const raw of [["what the [__]", ""], ["what the [_", "_]"], ["what the [_", "", "_]"]]) {
+    const h = makeHarness([]);
+    h.segments.push(...raw.map(textContent => ({ textContent, contains() { return false; } })));
+    h.video.currentTime = 10;
+    h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false }, {
+      tokens: [{ ...h.token(0, 0, 10), deterministicWord: "fuck" }],
+      timeline: [timedCue("what the [__]", 9, 12)]
+    }, "track-a");
+    const joined = () => h.segments.map(n => n.textContent).join("");
+    assert.strictEqual(joined(), "what the fuck");
+    h.video.currentTime = 60;
+    h.listeners.seeking();
+    h.listeners.seeked();
+    assert.strictEqual(joined(), "what the fuck", "old row remains until replaced");
+    h.video.currentTime = 10;
+    h.listeners.seeking();
+    h.segments.at(-1).textContent = " next line";
+    h.notifyCaptionMutation();
+    assert.strictEqual(joined(), "what the fuck next line", "no stale bracket on the surviving span");
   }
 });
 

@@ -357,24 +357,37 @@
     });
   }
 
+  function earlyAudioRelevant(segment, playheadMs) {
+    var start = Number.isFinite(segment.startMs) ? segment.startMs : segment.receivedMs;
+    var duration = Number.isFinite(segment.durationMs) && segment.durationMs > 0
+      ? segment.durationMs : WINDOW_SECONDS * 1000;
+    return start + duration > playheadMs - (AUDIO_BEFORE_SECONDS + SLOT_GRACE_SECONDS) * 1000;
+  }
+
+  function timingRank(segment) {
+    if (!Number.isFinite(segment.startMs)) return 2;
+    return Number.isFinite(segment.durationMs) && segment.durationMs > 0 ? 0 : 1;
+  }
+
   function bufferEarlyAudio(detail) {
     if (detail.buffer.byteLength > EARLY_AUDIO_BYTES) return;
-    var earliestMs = (playheadSeconds() - AUDIO_BEFORE_SECONDS - SLOT_GRACE_SECONDS) * 1000;
+    var playheadMs = playheadSeconds() * 1000;
     var bytes = 0;
     var duration = 0;
     var count = 0;
-    // Keep the nearest segments, including the lead-in to a just-started cue.
-    // Missing SABR timestamps still count towards the byte and segment caps.
-    earlyAudio.unshift(detail);
-    earlyAudio.sort(function byTime(a, b) { return (a.startMs || 0) - (b.startMs || 0); });
-    earlyAudio = earlyAudio.filter(function retain(segment, index, all) {
-      var ms = Math.max(0, segment.durationMs || 0);
-      if (Number.isFinite(segment.startMs)) {
-        if (ms && segment.startMs + ms <= earliestMs) return false;
-        if (index && all[index - 1].startMs === segment.startMs) return false;
-      }
+    var retainedStarts = new Set();
+    // Prefer full timing, then missing durations, then untimed packets
+    // (newest first). Only an accepted packet owns its timestamp.
+    earlyAudio.unshift(Number.isFinite(detail.startMs) ? detail : Object.assign({}, detail, { receivedMs: playheadMs }));
+    earlyAudio.sort(function byTime(a, b) {
+      return timingRank(a) - timingRank(b) || (a.startMs || 0) - (b.startMs || 0);
+    });
+    earlyAudio = earlyAudio.filter(function retain(segment) {
+      if (!earlyAudioRelevant(segment, playheadMs) || retainedStarts.has(segment.startMs)) return false;
+      var ms = Number.isFinite(segment.durationMs) ? Math.max(0, segment.durationMs) : 0;
       if (bytes + segment.buffer.byteLength > EARLY_AUDIO_BYTES ||
           duration + ms > EARLY_AUDIO_MS || count >= EARLY_AUDIO_SEGMENTS) return false;
+      if (Number.isFinite(segment.startMs)) retainedStarts.add(segment.startMs);
       bytes += segment.buffer.byteLength;
       duration += ms;
       count += 1;
@@ -1226,7 +1239,12 @@
     rememberTimedTextTokens(captionTokens);
     var buffered = earlyAudio;
     earlyAudio = [];
-    if (pendingTokens.size) buffered.forEach(setSabrAudioData);
+    if (pendingTokens.size && buffered.length) {
+      var playheadMs = playheadSeconds() * 1000;
+      buffered.forEach(function replay(segment) {
+        if (earlyAudioRelevant(segment, playheadMs)) setSabrAudioData(segment);
+      });
+    }
     if (pendingTokens.size || resolvedTokens.size || canUseTextModel() && captionTokens.length) {
       watchVideoSeeks();
       scheduleVisibleCaptionResolution();
@@ -1252,13 +1270,17 @@
     var fullText = "";
     var entries = [];
 
-    segments.forEach(function addSegment(segment, index) {
+    segments.forEach(function addSegment(segment) {
       var visible = segment.textContent || "";
       var previous = useOriginal && renderedCaptions.get(segment);
-      var text = previous && previous.visible === visible ? previous.original : visible;
+      if (previous && previous.visible !== visible) {
+        renderedCaptions.delete(segment);
+        previous = null;
+      }
+      var text = previous ? previous.original : visible;
 
       // Do not insert a synthetic word boundary between the two underscores.
-      if (index && !(fullText.endsWith("_") && text.startsWith("_"))) fullText += " ";
+      if (fullText && text && !(fullText.endsWith("_") && text.startsWith("_"))) fullText += " ";
 
       entries.push({
         segment: segment,
@@ -1384,8 +1406,11 @@
     if (!options.rulesEnabled && !options.whisperEnabled) return false;
     var snapshot = captionSnapshot(segments, true);
     var mapping = visibleTokenMapping(snapshot.text);
+    // During a seek or a rolling-row update, only part of the old cue
+    // may still exist. Restoring those fragments can expose half a blank.
+    if (!mapping) return false;
     var parts = snapshot.entries.map(function original(entry) { return entry.text; });
-    var rendered = mapping ? root.UncensoredTimedText.replaceSegmentTokens(parts, function wordAt(ordinal, marker, anchor) {
+    var rendered = root.UncensoredTimedText.replaceSegmentTokens(parts, function wordAt(ordinal, marker, anchor) {
       var index = mapping[ordinal];
       if (index === undefined) return undefined;
       var resolution = resolutionForTokenIndex(index);
@@ -1398,7 +1423,7 @@
         displayedRules.set(index, Object.assign({}, resolution));
       }
       return resolution.word;
-    }) : parts;
+    });
     var changed = false;
     snapshot.entries.forEach(function render(entry, index) {
       var text = rendered[index];

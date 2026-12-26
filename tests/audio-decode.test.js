@@ -278,7 +278,63 @@ async function boundedPrefetch() {
   assert.strictEqual(count.calls.length, 128, "unknown durations still have a hard segment cap");
 }
 
+async function sparsePrefetch() {
+  const expired = makeHarness();
+  expired.video.currentTime = 8;
+  await expired.send(0, 1);
+  await expired.audio.setSabrAudioData({ buffer: new Uint8Array([2]).buffer, startMs: 0, durationMs: 500 });
+  expired.track(8);
+  await expired.audio.setSabrAudioData(null);
+  assert.deepStrictEqual(expired.calls, [1], "rejected duplicate must not evict usable audio");
+
+  const limited = makeHarness();
+  await limited.send(0, 1);
+  await limited.send(10000, 2);
+  await limited.audio.setSabrAudioData({ buffer: new ArrayBuffer(8 * 1024 * 1024), startMs: 10000, durationMs: 10000 });
+  limited.track(12);
+  await limited.audio.setSabrAudioData(null);
+  assert.deepStrictEqual(limited.calls, [1, 2], "over-budget duplicate must leave the original intact");
+
+  for (const fields of [{}, { durationMs: 0 }, { startMs: 0 }, { startMs: 0, durationMs: 0 }]) {
+    const h = makeHarness();
+    await h.audio.setSabrAudioData({ buffer: new Uint8Array([1]).buffer, ...fields });
+    h.video.currentTime = 200;
+    await h.send(200000, 2);
+    h.track(201);
+    await h.audio.setSabrAudioData(null);
+    assert.deepStrictEqual(h.calls, [2], "expire stale segments with missing timing");
+  }
+
+  const delayed = makeHarness();
+  await delayed.audio.setSabrAudioData({ buffer: new Uint8Array([1]).buffer, startMs: 0 });
+  delayed.video.currentTime = 200;
+  delayed.track(201);
+  await delayed.audio.setSabrAudioData(null);
+  assert.deepStrictEqual(delayed.calls, [], "recheck age when captions arrive after the last audio packet");
+
+  const partial = makeHarness();
+  for (let i = 0; i < 128; i++) {
+    await partial.audio.setSabrAudioData({ buffer: new Uint8Array([1]).buffer, startMs: i, durationMs: 0 });
+  }
+  partial.video.currentTime = 20;
+  await partial.send(20000, 2);
+  partial.track(21);
+  await partial.audio.setSabrAudioData(null);
+  assert.strictEqual(partial.calls[0], 2, "current segment takes precedence over uncertain old coverage");
+
+  const missing = makeHarness();
+  for (let i = 0; i < 128; i++) {
+    await missing.audio.setSabrAudioData({ buffer: new Uint8Array([1]).buffer });
+  }
+  await missing.send(10000, 2);
+  missing.track(11);
+  await missing.audio.setSabrAudioData(null);
+  assert.strictEqual(missing.calls[0], 2, "timestamped current audio outranks unknown segments");
+  assert.strictEqual(missing.calls.length, 128);
+}
+
 (async function main() {
+  await sparsePrefetch();
   await beforeCaptions();
   await boundedPrefetch();
   await timeoutAndModeRecovery();
