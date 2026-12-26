@@ -1,15 +1,18 @@
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const { spawnSync } = require("child_process");
 
 const root = path.join(__dirname, "..");
 const flags = new Set(process.argv.slice(2));
 const release = flags.has("--release");
 
-// Source reports live in the private, gitignored corpus; public checkouts (CI) skip strict provenance.
+// A clean checkout has no private source reports. A partial set must fail the release check.
+const sources = require("../docs/evaluation-metrics.json").rows.flatMap(row => row.source ? [row.source.report] : []);
 const generated = path.join(root, "corpus/generated");
-const corpusAvailable = fs.existsSync(generated) && fs.readdirSync(generated).some((name) => name.endsWith(".json"));
-if (release && !corpusAvailable) console.log("Skipping strict metrics provenance: corpus/generated is not available.");
+const corpusAvailable = sources.some(file => fs.existsSync(path.resolve(root, file))) ||
+  (fs.existsSync(generated) && fs.readdirSync(generated).some(name => name.endsWith(".json")));
+if (release && !corpusAvailable) console.log("Skipping strict metrics provenance: none of the private source reports are available.");
 run("node", ["tools/evaluation-metrics.js", "--check",
   ...(release && corpusAvailable ? ["--strict-provenance"] : [])]);
 
@@ -19,41 +22,27 @@ function run(command, args) {
     stdio: "inherit",
     env: { ...process.env, NO_UPDATE_NOTIFIER: "1" }
   });
-  if (result.status !== 0) process.exit(result.status || 1);
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`${command} ${args[0]} failed (${result.signal || result.status})`);
 }
 
-function benchmark() {
-  const candidateReport = "corpus/generated/paired-rules-any-candidate-report.json";
-  const reports = {
-    "whisper-only": "corpus/generated/whisper-only-report.json",
-    "rules-only": "corpus/generated/paired-rules-only-report.json",
-    "rules+whisper": "corpus/generated/rules-whisper-report.json"
-  };
+function withScratch(task) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "uncensored-benchmark-"));
+  try { task(directory); }
+  finally { fs.rmSync(directory, { recursive: true }); }
+}
 
-  run("node", ["tools/evaluate-whisper-only.js", "--output", reports["whisper-only"]]);
-  run("node", ["tools/evaluate-whisper-only.js", "--mode", "rules-only",
-    "--discoverPaired", "true", "--skipMissing", "true", "--output", reports["rules-only"]]);
-  run("node", ["tools/evaluate-whisper-only.js", "--mode", "rules-only",
-    "--rulesScoring", "any-candidate", "--discoverPaired", "true",
-    "--skipMissing", "true", "--output", candidateReport]);
-  run("node", ["tools/evaluate-whisper-only.js", "--mode", "rules+whisper",
-    "--transcripts", reports["whisper-only"], "--output", reports["rules+whisper"]]);
-
-  for (const [mode, file] of Object.entries(reports)) {
-    const report = JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
-    const summary = report.summary;
-    const precision = (100 * summary.precision).toFixed(1);
-    const coverage = (100 * summary.coverage).toFixed(1);
-    const correct = summary.correctCount;
-    const scored = summary.scoredCount;
-    console.log(`${mode}: ${precision}% precision, ${coverage}% coverage (${correct}/${scored})`);
+function benchmark(directory) {
+  const { modes } = require("./benchmark-modes");
+  const selection = process.argv.find(arg => arg.startsWith("--benchmark-manifest="));
+  const manifest = selection ? selection.slice("--benchmark-manifest=".length) : "tools/whisper-audio-fixtures.json";
+  for (const mode of modes) {
+    const file = path.join(directory, mode + ".json");
+    const cache = mode === "rules+whisper" ? ["--transcripts", path.join(directory, "whisper-only.json")] : [];
+    run("node", ["tools/evaluate-whisper-only.js", "--mode", mode, "--rulesScoring", "strict",
+      "--manifest", manifest, ...cache, "--output", file]);
   }
-  const candidate = JSON.parse(fs.readFileSync(path.join(root, candidateReport), "utf8")).summary;
-  console.log(`rules-any-candidate: ${(100 * candidate.precision).toFixed(1)}% precision, ` +
-    `${(100 * candidate.coverage).toFixed(1)}% coverage (${candidate.correctCount}/${candidate.scoredCount})`);
-  if (candidate.precision < 0.9) {
-    throw new Error("Rules any-candidate precision fell below 90%.");
-  }
+  run("node", ["tools/benchmark-modes.js", directory, manifest]);
 }
 
 function archivedBenchmark() {
@@ -66,13 +55,14 @@ function archivedBenchmark() {
     console.log("Skipping archived benchmark: archived reports are not available.");
     return;
   }
-  run("node", ["tools/archived-rules-benchmark.js", "--minimum-slots", "200000"]);
+  withScratch(directory => run("node", ["tools/archived-rules-benchmark.js", "--minimum-slots", "200000",
+    "--output", path.join(directory, "archive.json")]));
 }
 
 function javascriptFiles(directory) {
   return fs.readdirSync(path.join(root, directory), { withFileTypes: true }).flatMap((entry) => {
     const file = path.join(directory, entry.name);
-    return entry.isDirectory() ? javascriptFiles(file) : entry.name.endsWith(".js") ? [file] : [];
+    return entry.isDirectory() ? javascriptFiles(file) : /\.m?js$/.test(entry.name) ? [file] : [];
   });
 }
 
@@ -100,9 +90,9 @@ if (release) {
     "--source-dir", "dist/firefox", "--warnings-as-errors"]);
 }
 archivedBenchmark();
-if (flags.has("--benchmark") || flags.has("--all")) benchmark();
+if (flags.has("--benchmark") || flags.has("--all")) withScratch(benchmark);
 if (flags.has("--browsers") || flags.has("--all")) {
   run("node", ["tools/browser-smoke.js", ...process.argv.slice(2).filter(function browserArgument(arg) {
-    return !["--all", "--benchmark", "--browsers", "--release"].includes(arg);
+    return !arg.startsWith("--benchmark-manifest=") && !["--all", "--benchmark", "--browsers", "--release"].includes(arg);
   })]);
 }
