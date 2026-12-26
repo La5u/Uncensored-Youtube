@@ -695,6 +695,13 @@ const expandedCase = rules.applyDeterministicRules("İ".repeat(45) + " 🎶 [ __
 assert.deepStrictEqual(expandedCase.trace.map(({ tokenIndex, textStart, textEnd }) =>
   [tokenIndex, textStart, textEnd]), [[0, 49, 53], [1, 68, 73]]);
 assert.strictEqual(expandedCase.replacements[0].word, "fuck?");
+for (const prefix of ["İ", "İ".repeat(45), "qzx. İ 🎶 [ __ ] qzx. İ"]) {
+  const withPrefix = rules.applyDeterministicRules(prefix + " [__] This.", { trace: true });
+  const expected = rules.applyDeterministicRules(prefix.replace(/İ/g, "ø") + " [__] This.", { trace: true });
+  assert.strictEqual(withPrefix.replacements.at(-1)?.word, "fuck.");
+  assert.deepStrictEqual(withPrefix.replacements, expected.replacements);
+  assert.deepStrictEqual(withPrefix.trace, expected.trace);
+}
 const exposedBlank = rules.applyDeterministicRules("[\n[music]__] what the [__]", { trace: true });
 assert.deepStrictEqual(exposedBlank.trace.map(({ tokenIndex, textStart, textEnd }) =>
   [tokenIndex, textStart, textEnd]), [[0, 0, 6], [1, 16, 20]]);

@@ -15,7 +15,7 @@
   var CENSORED_TOKEN_REGEX = /\[\s*__\s*\]/gu;
   var WILDCARD_TOKEN = "*";
   var WILDCARD_REGEX = "(?:(?!\\[__\\])\\S)+";
-  var RULE_WORD_REGEX = /[*]|\[__\]|[\p{L}\p{N}_']+/gu;
+  var RULE_WORD_REGEX = /[*]|\[\s*__\s*\]|[\p{L}\p{N}_']+/gu;
   // `<name>` in a rule template matches one word from data.WORD_CLASSES[name].
   var WORD_CLASS_REGEX = /<([a-z-]+)>/g;
   var WORD_CLASSES = new Map(Object.entries(data.WORD_CLASSES || {}).map(function classSet(entry) {
@@ -301,14 +301,16 @@
   }
 
   function ruleWordSpans(text) {
-    var normalized = normalizeCensoredTokens(text).toLowerCase().replace(/\u2019/g, "'");
+    // Find offsets before folding case or collapsing blanks. Both can
+    // change the length of the string used to slice rule windows.
+    var normalized = text.replace(/\u2019/g, "'");
     var words = [];
     var spans = [];
     var matcher = RULE_WORD_REGEX;
     var match;
 
     while ((match = matcher.exec(normalized)) !== null) {
-      words.push(match[0]);
+      words.push(match[0].startsWith("[") ? CENSORED_TOKEN : match[0].toLowerCase());
       spans.push({ start: match.index, end: match.index + match[0].length });
     }
 

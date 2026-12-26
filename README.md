@@ -41,7 +41,7 @@ The canonical snapshot is [`docs/evaluation-metrics.json`](docs/evaluation-metri
 
 Development rows are in-sample.
 No held-out test score is available.
-Rows marked stale/superseded describe older versions of the code. Current evaluator fingerprints: rules 4356:39:d9bx96, aux 7bu55f, engine 2o24hq.
+Rows marked stale/superseded describe older versions of the code. Current evaluator fingerprints: rules 4356:39:d9bx96, aux 7bu55f, engine 1h40fk4.
 <!-- evaluation-metrics:end -->
 
 The later [frozen audio comparison](docs/FROZEN_AUDIO_EXPERIMENT.md) is documented
