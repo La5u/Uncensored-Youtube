@@ -13,7 +13,11 @@ function varint(value) {
 }
 
 function part(type, data) {
-  return Uint8Array.from(varint(type).concat(varint(data.length), Array.from(data)));
+  // Outer UMP lengths use leading length bits, unlike the protobuf fields below.
+  const n = data.length;
+  const size = n < 128 ? [n] : n < 16384 ? [0x80 | (n & 63), n >> 6] :
+    n < 2 ** 21 ? [0xc0 | (n & 31), n >> 5, n >> 13] : [0xe0 | (n & 15), n >> 4, n >> 12, n >> 20];
+  return concat([Uint8Array.of(type, ...size), data]);
 }
 
 function header(fields) {
@@ -50,11 +54,11 @@ const initPayload = concat([
   part(20, initHeader),
   part(21, Uint8Array.from([1, 10, 11]))
 ]);
-const mediaPayload = concat([
+const mediaStart = concat([
   part(20, mediaHeader),
-  part(21, Uint8Array.from([2, 20, 21, 22])),
-  part(22, Uint8Array.from([2]))
+  part(21, Uint8Array.from([2, 20, 21, 22]))
 ]);
+const mediaPayload = concat([mediaStart, part(22, [2])]);
 const payload = concat([
   initPayload,
   mediaPayload
@@ -183,29 +187,105 @@ const recovered = streamDecoder.push({ type: "chunk", streamId: 3, buffer: media
 assert.strictEqual(recovered.length, 1);
 assert.deepStrictEqual(Array.from(new Uint8Array(recovered[0].buffer)), [...freshWebmInit, 20, 21, 22]);
 
-// Unfinished segments and headers are bounded per stream; an exhausted stream is retired.
-// UMP sizes above 127 use UMP's length-prefixed varint, not protobuf's.
-function largePart(type, data) {
-  const size = data.length;
-  return concat([Uint8Array.from([type, 0xe0 | (size & 0x0f), (size >> 4) & 0xff, (size >> 12) & 0xff,
-    (size >> 20) & 0xff]), data]);
+function feed(decoder, bytes, streamId = 1) {
+  return decoder.push({ type: "chunk", streamId, buffer: bytes.buffer });
 }
+
+const MiB = 1024 * 1024;
+for (const size of [1200 * 1024, 2 * MiB]) {
+  const decoder = sabr.createStreamDecoder();
+  const data = new Uint8Array(size).fill(0x5a);
+  data[0] = 2;
+  // Exercise both five-byte UMP fields at the exact payload limit.
+  const frame = size === 2 * MiB ?
+    concat([[0xf0, 21, 0, 0, 0, 0xf0, 0, 0, 32, 0], data]) : part(21, data);
+  feed(decoder, concat([decoderInit, part(20, mediaHeader)]));
+  for (let i = 0; i < 10; i++) feed(decoder, frame.slice(i, i + 1));
+  for (let i = 10; i < frame.length - 1; i += 65536) {
+    assert.deepStrictEqual(feed(decoder, frame.slice(i, Math.min(i + 65536, frame.length - 1))), []);
+  }
+  assert.strictEqual(feed(decoder, concat([decoderInit, mediaPayload]), 2).length, 1);
+  const results = feed(decoder, concat([frame.slice(-1), part(22, [2]), mediaPayload]));
+  assert.strictEqual(results.length, 2);
+  assert.deepStrictEqual(new Uint8Array(results[0].buffer), concat([webmInit, data.subarray(1)]));
+  assert.deepStrictEqual(results[1], decoded[0]);
+}
+
+const recoveredSegments = [];
+const malformed = sabr.createParser({ onSegment: segment => recoveredSegments.push(segment) });
+malformed.push(mediaStart.buffer);
+assert.strictEqual(malformed.push(Uint8Array.of(21, 0xe1, 0, 0).buffer), true);
+assert.strictEqual(malformed.push(Uint8Array.of(2).buffer), false, "reject 2 MiB + 1 before buffering");
+assert.strictEqual(malformed.retired(), false);
+for (const byte of concat([part(21, []), part(21, [0xf0]), payload])) {
+  assert.strictEqual(malformed.push(Uint8Array.of(byte).buffer), true);
+}
+assert.strictEqual(recoveredSegments[0].bytes, 3, "reused IDs must not resurrect discarded media");
+malformed.push(concat([mediaStart, mediaPayload]).buffer);
+assert.strictEqual(recoveredSegments[1].bytes, 3, "an unclosed earlier header must not prefix a new segment");
+
+// Unfinished segments and headers are bounded per stream; an exhausted stream is retired.
 const unfinished = sabr.createParser({});
-const megabyte = concat([Uint8Array.from([5]), new Uint8Array(1024 * 1024)]);
+const megabyte = part(21, concat([[5], new Uint8Array(MiB)]));
 const unfinishedResults = [unfinished.push(part(20, header({ headerId: 5, itag: 140 })).buffer)];
-for (let i = 0; i < 20; i += 1) unfinishedResults.push(unfinished.push(largePart(21, megabyte).buffer));
+for (let i = 0; i < 20; i += 1) unfinishedResults.push(unfinished.push(megabyte.buffer));
 assert.strictEqual(unfinishedResults.indexOf(false), 17, "retired once retained bytes pass 16 MiB");
 assert.strictEqual(unfinished.retired(), true);
+unfinished.reset();
+assert.strictEqual(unfinished.push(payload.buffer), true);
 const headerFlood = sabr.createParser({});
 assert.strictEqual(headerFlood.push(concat(Array.from({ length: 300 }, (_, index) =>
   part(20, header({ headerId: index + 1, itag: 140 })))).buffer), false);
 const budgetDecoder = sabr.createStreamDecoder();
 budgetDecoder.push({ type: "chunk", streamId: 1, buffer: part(20, header({ headerId: 5, itag: 140 })).buffer });
-for (let i = 0; i < 17; i += 1) budgetDecoder.push({ type: "chunk", streamId: 1, buffer: largePart(21, megabyte).buffer });
+for (let i = 0; i < 17; i += 1) feed(budgetDecoder, megabyte);
 for (let streamId = 2; streamId <= 9; streamId += 1) {
   budgetDecoder.push({ type: "chunk", streamId, buffer: decoderInit.buffer });
 }
 assert.strictEqual(budgetDecoder.push({ type: "chunk", streamId: 9, buffer: mediaPayload.buffer }).length, 1,
   "a retired stream frees its parser slot");
+
+const videoHeader = part(20, header({ headerId: 5, itag: 248 }));
+function initFor(itag, codec) {
+  return concat([
+    part(20, header({ headerId: 3, itag, isInitSeg: true })),
+    part(21, concat([[3], splitWebmHeader, Buffer.from(codec)])), part(22, [3])
+  ]);
+}
+for (const codec of ["V_VP9", "unknown", "A_VORBIS"]) {
+  const decoder = sabr.createStreamDecoder();
+  feed(decoder, concat([initFor(248, codec), videoHeader, decoderInit, mediaStart]));
+  for (let i = 0; i < 17; i++) feed(decoder, megabyte);
+  assert.deepStrictEqual(feed(decoder, part(22, [2])), codec === "V_VP9" ? decoded : [],
+    "only confirmed video bypasses the unfinished media budget");
+}
+const rawVideo = [];
+sabr.createParser({ onSegment: segment => rawVideo.push(segment) }).push(concat([
+  initFor(248, "V_VP9"), videoHeader, part(21, [5, 42]), part(22, [5])
+]).buffer);
+assert.strictEqual(rawVideo[0].bytes, 1, "raw parser stays codec-neutral");
+
+const resumedVideo = sabr.createStreamDecoder();
+feed(resumedVideo, concat([initFor(248, "V_VP9"), decoderInit]));
+resumedVideo.push({ type: "end", streamId: 1 });
+feed(resumedVideo, videoHeader, 2);
+for (let i = 0; i < 17; i++) feed(resumedVideo, megabyte, 2);
+assert.deepStrictEqual(feed(resumedVideo, mediaPayload, 2), decoded,
+  "later responses may omit init for the same video and audio formats");
+
+// Even the magic and the codec can span several completed init headers.
+const vorbis = sabr.createStreamDecoder();
+const mixedInit = concat([splitWebmHeader, Buffer.from("V_VP9 A_VORBIS")]);
+for (const piece of [mixedInit.slice(0, 2), mixedInit.slice(2, -3), mixedInit.slice(-3)]) {
+  feed(vorbis, concat([part(20, initHeader), part(21, concat([[1], piece])), part(22, [1])]));
+}
+assert.deepStrictEqual(new Uint8Array(feed(vorbis, mediaPayload)[0].buffer), concat([mixedInit, [20, 21, 22]]));
+
+const openInit = sabr.createStreamDecoder();
+feed(openInit, concat([initFor(140, "V_VP9").slice(0, -3), mediaStart]));
+const delayed = feed(openInit, concat([
+  part(21, concat([[3], Buffer.from(" A_VORBIS")])), part(22, [3]), part(22, [2])
+]));
+assert.deepStrictEqual(delayed, feed(vorbis, mediaPayload), "do not skip media while initialization is open");
 
 console.log("sabr-parser.test.js passed");

@@ -2,7 +2,6 @@
   "use strict";
   var root = typeof globalThis !== "undefined" ? globalThis : this;
 
-  var MAX_CARRY_BYTES = 1024 * 1024;
   var MAX_PART_BYTES = 2 * 1024 * 1024;
   // Per-stream budgets for init chunks, unfinished segments and media headers; a stream
   // that exceeds them is retired rather than allowed to grow without bound.
@@ -40,44 +39,6 @@
       value: value,
       offset: offset + length
     };
-  }
-
-  function parseUmpParts(bytes) {
-    var offset = 0;
-    var parts = [];
-    var invalid = false;
-
-    while (offset < bytes.length) {
-      var type = readUmpVarint(bytes, offset);
-      var size;
-      var dataStart;
-
-      if (!type) {
-        return { parts: parts, offset: offset, invalid: invalid };
-      }
-
-      size = readUmpVarint(bytes, type.offset);
-      if (!size) {
-        return { parts: parts, offset: offset, invalid: invalid };
-      }
-
-      if (size.value > MAX_PART_BYTES) {
-        return { parts: parts, offset: offset, invalid: true };
-      }
-
-      dataStart = size.offset;
-      if (dataStart + size.value > bytes.length) {
-        return { parts: parts, offset: offset, invalid: invalid };
-      }
-
-      parts.push({
-        type: type.value,
-        data: bytes.subarray(dataStart, dataStart + size.value)
-      });
-      offset = dataStart + size.value;
-    }
-
-    return { parts: parts, offset: offset, invalid: invalid };
   }
 
   function readProtoVarint(bytes, offset) {
@@ -171,7 +132,10 @@
   }
 
   function createParser(options) {
-    var carry = new Uint8Array(0);
+    // Each UMP frame starts with two varints of at most five bytes each.
+    var prefix = new Uint8Array(10);
+    var prefixLength = 0;
+    var pending = null;
     var headers = Object.create(null);
     var audio = new Map();
     var retainedBytes = 0;
@@ -179,19 +143,26 @@
     var retired = false;
     var onSegment = options && options.onSegment;
     var onInitSegment = options && options.onInitSegment;
-
-    function resetState() {
-      carry = new Uint8Array(0);
-      headers = Object.create(null);
-      headerCount = 0;
-      audio.clear();
-      retainedBytes = 0;
-    }
+    var isVideo = options && options.isVideo;
 
     function resetScratch() {
-      carry = new Uint8Array(0);
+      prefixLength = 0;
+      pending = null;
+      // Discard unfinished data with its headers, even if the next frame reuses an ID.
+      audio.forEach(function discardMedia(entry) {
+        Object.keys(entry.activeSegments).forEach(function release(id) {
+          retainedBytes -= entry.activeSegments[id].bytes;
+        });
+        entry.activeSegments = Object.create(null);
+      });
       headers = Object.create(null);
       headerCount = 0;
+    }
+
+    function resetState() {
+      audio.clear();
+      retainedBytes = 0;
+      resetScratch();
     }
 
     function appendAudioChunk(header, chunk) {
@@ -202,8 +173,6 @@
       if (!header.itag || !chunk.length) {
         return;
       }
-      retainedBytes += chunk.length;
-
       entry = audio.get(key);
       if (!entry) {
         entry = {
@@ -214,7 +183,22 @@
         audio.set(key, entry);
       }
 
+      // Wait for the init headers to close. Both the magic and the codec
+      // can span multiple headers, and more init bytes invalidate the verdict.
+      if (isVideo && !header.isInitSeg && entry.video !== false) {
+        var initializing = Object.keys(headers).some(function openInit(id) {
+          return headers[id].itag === header.itag && headers[id].isInitSeg;
+        });
+        if (!initializing && entry.video === undefined) {
+          entry.video = isVideo(key, entry.initChunks);
+        }
+        if (!initializing && entry.video) return;
+      }
+
+      retainedBytes += chunk.length;
+      chunk = chunk.slice();
       if (header.isInitSeg) {
+        entry.video = undefined;
         entry.initChunks.push(chunk);
         if (onInitSegment) {
           onInitSegment(header.itag, chunk);
@@ -235,7 +219,7 @@
       segment.bytes += chunk.length;
     }
 
-    function finalizeSegment(headerId) {
+    function finalizeSegment(headerId, discard) {
       var header = headers[headerId];
       var entry = audio.get(String(header && header.itag));
       var segment = entry && entry.activeSegments[String(headerId)];
@@ -247,6 +231,7 @@
 
       delete entry.activeSegments[String(headerId)];
       retainedBytes -= segment.bytes;
+      if (discard) return;
       chunks = entry.initChunks.concat(segment.chunks);
       if (onSegment) {
         onSegment({
@@ -258,61 +243,71 @@
       }
     }
 
+    function handlePart(type, data) {
+      var headerId;
+      var header;
+
+      if (type === 20) {
+        header = parseMediaHeader(data);
+        if (header.headerId !== undefined) {
+          if (!headers[header.headerId]) headerCount += 1;
+          else finalizeSegment(header.headerId, true);
+          headers[header.headerId] = header;
+        }
+      } else if (type === 21 && data.length) {
+        headerId = readUmpVarint(data, 0);
+        if (headerId && headers[headerId.value]) {
+          appendAudioChunk(headers[headerId.value], data.subarray(headerId.offset));
+        }
+      } else if (type === 22) {
+        headerId = readUmpVarint(data, 0);
+        if (headerId) {
+          finalizeSegment(headerId.value);
+          if (headers[headerId.value]) headerCount -= 1;
+          delete headers[headerId.value];
+        }
+      }
+    }
+
     return {
       push: function push(buffer) {
-        var bytes;
-        var combined;
-        var parsed;
+        if (retired) return false;
+        if (!buffer) return true;
 
-        if (retired) {
-          return false;
-        }
-        if (!buffer) {
-          return true;
-        }
-
-        bytes = new Uint8Array(buffer);
-        combined = new Uint8Array(carry.length + bytes.length);
-        combined.set(carry, 0);
-        combined.set(bytes, carry.length);
-        parsed = parseUmpParts(combined);
-        if (parsed.invalid) {
-          resetScratch();
-          return false;
-        }
-        carry = combined.slice(parsed.offset);
-        if (carry.length > MAX_CARRY_BYTES) {
-          resetScratch();
-          return false;
-        }
-        parsed.parts.forEach(function handlePart(part) {
-          var headerId;
-          var header;
-
-          if (part.type === 20) {
-            header = parseMediaHeader(part.data);
-            if (header.headerId !== undefined) {
-              if (!headers[header.headerId]) headerCount += 1;
-              headers[header.headerId] = header;
+        var bytes = new Uint8Array(buffer);
+        var offset = 0;
+        while (offset < bytes.length) {
+          if (pending) {
+            var count = Math.min(bytes.length - offset, pending.data.length - pending.used);
+            pending.data.set(bytes.subarray(offset, offset + count), pending.used);
+            pending.used += count;
+            offset += count;
+            if (pending.used < pending.data.length) return true;
+            handlePart(pending.type, pending.data);
+            pending = null;
+          } else {
+            prefix[prefixLength++] = bytes[offset++];
+            var view = prefix.subarray(0, prefixLength);
+            var type = readUmpVarint(view, 0);
+            var size = type && readUmpVarint(view, type.offset);
+            if (!size) continue;
+            prefixLength = 0;
+            if (size.value > MAX_PART_BYTES) {
+              resetScratch();
+              return false;
             }
-          } else if (part.type === 21 && part.data.length) {
-            headerId = readUmpVarint(part.data, 0);
-            if (headerId && headers[headerId.value]) {
-              appendAudioChunk(headers[headerId.value], part.data.slice(headerId.offset));
+            if (size.value > bytes.length - offset) {
+              pending = { type: type.value, data: new Uint8Array(size.value), used: 0 };
+              continue;
             }
-          } else if (part.type === 22) {
-            headerId = readUmpVarint(part.data, 0);
-            if (headerId) {
-              finalizeSegment(headerId.value);
-              if (headers[headerId.value]) headerCount -= 1;
-              delete headers[headerId.value];
-            }
+            handlePart(type.value, bytes.subarray(offset, offset + size.value));
+            offset += size.value;
           }
-        });
-        if (retainedBytes > MAX_RETAINED_BYTES || headerCount > MAX_HEADERS) {
-          resetState();
-          retired = true;
-          return false;
+          if (retainedBytes > MAX_RETAINED_BYTES || headerCount > MAX_HEADERS) {
+            resetState();
+            retired = true;
+            return false;
+          }
         }
         return true;
       },
@@ -320,8 +315,9 @@
         return retired;
       },
       flush: function flush() {
-        Object.keys(headers).forEach(finalizeSegment);
-        carry = new Uint8Array(0);
+        Object.keys(headers).forEach(function finish(id) { finalizeSegment(id); });
+        prefixLength = 0;
+        pending = null;
       },
       reset: function reset() {
         resetState();
@@ -331,18 +327,24 @@
   }
 
   function hasWebmHeader(chunks) {
-    var chunk = chunks && chunks[0];
-
-    return chunk && chunk.length >= 4 &&
-      chunk[0] === 0x1a && chunk[1] === 0x45 &&
-      chunk[2] === 0xdf && chunk[3] === 0xa3;
+    var magic = [0x1a, 0x45, 0xdf, 0xa3];
+    var matched = 0;
+    for (var i = 0; chunks && i < chunks.length; i += 1) {
+      for (var j = 0; j < chunks[i].length; j += 1) {
+        if (chunks[i][j] !== magic[matched++]) return false;
+        if (matched === magic.length) return true;
+      }
+    }
+    return false;
   }
 
-  function hasAudioCodec(chunks) {
-    var bytes = new Uint8Array(chunksToArrayBuffer(chunks || []));
+  function initCodec(chunks) {
+    if (!hasWebmHeader(chunks)) return;
+    var bytes = new Uint8Array(chunksToArrayBuffer(chunks));
     var text = new TextDecoder("latin1").decode(bytes);
 
-    return text.indexOf("A_OPUS") !== -1 || text.indexOf("A_VORBIS") !== -1;
+    if (/A_OPUS|A_VORBIS/.test(text)) return "audio";
+    if (!text.includes("A_") && /V_VP8|V_VP9|V_AV1/.test(text)) return "video";
   }
 
   function createStreamDecoder() {
@@ -373,17 +375,20 @@
       var state = { pending: new Map(), segments: [] };
 
       state.parser = createParser({
+        isVideo: function knownVideo(key, chunks) {
+          return initCodec(chunks.length ? chunks : initByItag.get(key)) === "video";
+        },
         onInitSegment: function rememberInit(itag, chunk) {
           var key = String(itag);
           var chunks = state.pending.get(key) || [];
-          chunks.push(chunk.slice());
+          chunks.push(chunk);
           state.pending.set(key, chunks);
         },
         onSegment: function emitSegment(segment) {
           var chunks = segment.chunks;
           var init = completeInitFor(state, segment.itag);
 
-          if (!hasAudioCodec(init)) return;
+          if (initCodec(init) !== "audio") return;
           if (!hasWebmHeader(chunks)) chunks = init.concat(chunks);
           if (!hasWebmHeader(chunks)) return;
 
