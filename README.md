@@ -20,15 +20,15 @@ Automatic starts with **Rules first**. After five timed windows, it selects **Wh
 Older settings carry over. Enabling both switches selects Automatic. Off or both switches off disables the extension with Automatic selected. The evaluator calls Whisper first `rules+whisper`.
 
 <!-- evaluation-metrics:start -->
-### Current evaluation metrics
+### Evaluation snapshot
 
 The canonical snapshot is [`docs/evaluation-metrics.json`](docs/evaluation-metrics.json), as of 2026-10-02.
 
 | Tier | Status | Scored slots | Precision | Coverage |
 | --- | --- | ---: | ---: | ---: |
-| Manual-auto | development | 26,429 | 89.60% | 44.81% |
-| Synthetic | development | 149,135 | 89.94% | 40.16% |
-| Auto-auto | development | 10 | 100.00% | 80.00% |
+| Manual-auto | development (historical) | 26,429 | 89.60% | 44.81% |
+| Synthetic | development (historical) | 149,135 | 89.94% | 40.16% |
+| Auto-auto | development (historical) | 10 | 100.00% | 80.00% |
 | Historical validation (unverified) | diagnostic | 9 | 100.00% | 11.11% |
 | Held-out test | held-out-test | — | — | — |
 | Any-candidate oracle | diagnostic | — | 90.81% | 49.83% |
@@ -40,8 +40,30 @@ The canonical snapshot is [`docs/evaluation-metrics.json`](docs/evaluation-metri
 | Dense audio set, rules first | diagnostic (stale/superseded) | 2,449 | 95.08% | 89.10% |
 
 Development rows are in-sample.
+Historical development scores have no recorded evaluator fingerprints.
 No held-out test score is available.
-Rows marked stale/superseded describe older versions of the code. Current evaluator fingerprints: rules 4356:39:d9bx96, aux 7bu55f, engine 1h40fk4.
+Rows marked stale/superseded describe older versions of the code.
+
+<details>
+<summary>Evaluator fingerprint differences</summary>
+
+| Source report | Changed | Missing |
+| --- | --- | --- |
+| Synthetic Filmot gap sample, rules-only | rules, rulesAux, rulesEngine | decision, textModel |
+| Manual Filmot wave, rules-only | rules, rulesAux, rulesEngine | decision, textModel |
+| Dense audio set, rules only | rulesEngine | decision, textModel |
+| Dense audio set, Whisper only | rulesEngine | decision, transcriptGeneration |
+| Dense audio set, Whisper first | rulesEngine | decision, transcriptGeneration |
+| Dense audio set, rules first | rulesEngine | decision, transcriptGeneration, textModel |
+
+- rules `4356:39:d9bx96`
+- rulesAux `7bu55f`
+- rulesEngine `14vinr6`
+- decision `66f3lo`
+- transcriptGeneration `14ci9rv`
+- textModel `1i9f6n5`
+
+</details>
 <!-- evaluation-metrics:end -->
 
 The later [frozen audio comparison](docs/FROZEN_AUDIO_EXPERIMENT.md) is documented
@@ -50,14 +72,16 @@ provenance required for canonical held-out metrics.
 
 ### Evaluation caveats
 
-This is an English, playlist-selected development corpus. Videos qualify only
-when separate automatic and manual English captions exist, the automatic track
-contains `[__]`, and the manual track supplies a supported swear. It therefore
-does not represent YouTube generally or the natural prevalence of censored
-captions.
+The popup shows rounded historical estimates. Rules only used 160 English videos
+with 6,706 scored slots. The standard audio modes used 158 with 6,599 scored slots.
+The estimates come from earlier versions and cannot establish the size of a
+difference between modes on a shared sample.
 
-Rules were tuned and measured on this same corpus, so rules-only results are
-in-sample development figures rather than held-out estimates. Metrics are
+Development videos are selected for English captions and supported words.
+Synthetic pairs hide words in an uncensored automatic track and keep the original
+timeline. They provide primary rule evidence. Manual-auto pairs align a censored
+automatic track to a separate manual one and provide secondary evidence.
+Neither sample represents the prevalence of censorship on YouTube. Metrics are
 micro-averaged per caption slot, which gives prolific creators more influence.
 Evaluator reports also include `summary.creatorMacro` and
 `summary.creatorMacroByPairClass`, which weight each identified creator equally.
@@ -87,7 +111,9 @@ Caption, audio, and DOM state are scoped by video, track, and navigation
 generation. In Whisper first, original blanks stay in the caption response
 until audio is available. If a rule is needed when a cue first appears, the
 displayed word stays stable until a seek, track change or mode switch.
-Rules only and Rules first use deterministic rules if text scoring fails.
+Rules only and Rules first can show temporary deterministic fills while text
+scoring is unavailable. Repeated caption responses exclude temporary fills.
+An empty or failed reload leaves the last usable track in place.
 
 While waiting for captions, the extension buffers up to 180 seconds of
 compressed audio (8 MiB or 128 segments maximum). Decoding starts only for
@@ -95,8 +121,9 @@ pending slots and stops when the track has no blanks.
 Decoded segments are discarded when no pending token needs them.
 Whisper transport or inference failures get at most one retry after 250 ms.
 Valid empty decisions remain abstentions. Superseded navigation, track, seek, or
-mode requests do not retry or apply stale results. A host timeout does not cancel
-inference already running in the worker.
+mode requests do not retry or apply stale results. Queued Whisper requests
+expire individually after 60 seconds. A timeout during inference resets that
+worker and rejects its pending requests.
 
 The local quantized `whisper-tiny.en` model runs through vendored
 Transformers.js and ONNX Runtime Web. No remote code is loaded. Whisper does not
@@ -170,8 +197,8 @@ Whisper-only work should not change deterministic patterns unless rule behavior
 is explicitly in scope.
 
 Run tests, both builds, ZIP validation, and the archived corpus regression.
-When its ignored local source reports are present, this replays at least 200,000
-unique slots; the current inventory is 223,478:
+When the local archive reports are present, the replay checks at least 200,000
+unique slots.
 
 ```sh
 npm test
@@ -183,8 +210,9 @@ Before release, also require metric provenance and run pinned Firefox lint:
 npm run test:release
 ```
 
-A clean checkout skips only the archived replay until those local reports are
-restored; its unit test still runs from temporary miniature reports.
+A clean checkout without private reports skips the full archived replay and
+strict source verification. It still checks the metrics table and runs a
+miniature replay. A partial set of metric source reports fails the release check.
 
 The release check validates the canonical metrics snapshot and generated README
 table. After an intentional handoff update, regenerate that table with:
@@ -197,9 +225,14 @@ Optional checks:
 
 ```sh
 npm test -- --benchmark
+npm test -- --benchmark --benchmark-manifest=path/to/fixtures.json
 npm test -- --browsers --chromium-only --workspace URL [URL...]
 npm test -- --all --chromium-only --workspace URL [URL...]
 ```
+
+The optional benchmark compares four offline modes on the same labeled slots
+in each tier. It requires local caption pairs and audio. See the
+[benchmark procedure](docs/DEVELOPMENT.md#paired-mode-benchmark) for scoring details.
 
 The native, headless Firefox smoke checks one URL only (no SPA, pause, or
 playlist coverage). It defaults to the an5 video, `whisper-first`, and 90 s:

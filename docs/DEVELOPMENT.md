@@ -26,8 +26,10 @@ Whisper contract: `transcribeDetailed` resolves a decision with a string `word` 
 valid abstention); model/initialization exceptions reject, and worker/host failures arrive as
 errors, never as empty decisions. The page caller retries a failure once after 250 ms, then
 abstains. Navigation, caption/mode and seek epochs invalidate outstanding results; cancellation
-must not poison the new queue's failed-token cache. The host timeout bounds waiting, not worker
-execution: there is no inference cancellation or real-time latency guarantee.
+must not poison the new queue's failed-token cache. The shared host runs Whisper jobs
+serially. A waiter expires after 60 s without disturbing the current job. An active
+transcription gets 60 s and a preload gets 30 s. An active timeout resets that worker
+and rejects its queued jobs.
 
 `build.sh` stages only runtime formats (`js`, `mjs`, `html`, `css`, `json`, `png`, `wasm`,
 `onnx`, `bin`). Keep scratch code out of `src/`; update the filter and its test for a new asset type.
@@ -102,6 +104,30 @@ Both `--transcripts` and audio-mode `--reuse` check the window settings, scorer,
 code, captions and per-fixture SHA-256 audio identity. Regenerate reports with an incompatible
 generation fingerprint. Rules-only reuse is caption/rules based. Audio files must pass
 timestamp/decode coverage validation.
+
+### Paired mode benchmark
+
+`npm test -- --benchmark` uses the default audio manifest. Pass
+`--benchmark-manifest=path/to/fixtures.json` to select another local set with the
+same format. Missing files fail setup. If one mode skips a fixture, the comparison
+omits it from all four modes. The check compares caption and audio fingerprints,
+slot order, times and expected words. It reports strict precision and correct
+coverage for each tier. Rules first, the starting mode in Automatic, must reach
+90% precision on both offline decisions and displayed words.
+
+The display check replays the recorded audio decisions and runs the text model
+through the playback queue. A simulated player renders each whole cue at its
+midpoint, with a separate span per blank. The main comparison assumes answers
+are ready. Two extra Whisper first rows show what appears before audio arrives
+and what stays visible when it arrives late. These scenarios do not measure
+how often audio arrives on time in a browser.
+
+Rule first choice and any-candidate recall are separate diagnostics. A correct
+alternative in a candidate list gives no credit to a wrong output. To evaluate
+the wider text corpus independently, run `node tools/evaluate-whisper-only.js
+--mode rules-only --discoverPaired true --skipMissing true --output /tmp/rules-only.json`.
+
+### Audio and caption inputs
 
 The extension and the evaluator both run the shipped acoustic head (`--acousticHead`, default
 `src/models/acoustic-head-cnn.bin`, part of the transcript fingerprint; `none` turns it off). A
