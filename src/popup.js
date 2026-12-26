@@ -3,19 +3,19 @@
 
   var runtime = globalThis.browser || globalThis.chrome;
   var storage = runtime.storage.local;
-  // Measured on 158 English videos (6,599 scored slots) from creators the rules were not tuned on
-  // (frozen 2026-09-20 set, with 345 human audio labels; approximate percentages).
+  // Rounded historical estimates. Rules only used 160 videos (6,706 scored slots)
+  // and the standard audio modes used 158 (6,599 slots).
   var MODES = [
-    { id: "rules", title: "Rules only", precision: "Up to 89%", coverage: "Up to 46%", cpu: "Minimal",
+    { id: "rules", title: "Rules only", precision: "≈89%", coverage: "≈46%", cpu: "Minimal",
       description: "Fill words from caption context instantly. Uncertain slots stay hidden." },
-    { id: "rules-first", title: "Rules first", precision: "Up to 95%", coverage: "Up to 94%", cpu: "Moderate",
+    { id: "rules-first", title: "Rules first", precision: "≈95%", coverage: "≈94%", cpu: "Moderate",
       description: "Rules fill what they can; local Whisper listens only to the rest." },
     { id: "auto", title: "Automatic",
       description: "Whisper first on devices fast enough for it, Rules first otherwise." },
-    { id: "whisper-first", title: "Whisper first", precision: "Up to 97%", coverage: "Up to 95%", cpu: "High",
+    { id: "whisper-first", title: "Whisper first", precision: "≈97%", coverage: "≈95%", cpu: "High",
       description: "Whisper checks every slot; a rule word already shown stays on screen." },
-    { id: "whisper", title: "Whisper only", precision: "Up to 97%", coverage: "Up to 95%", cpu: "High",
-      decoderOnly: { precision: "Up to 97%", coverage: "Up to 90%" },
+    { id: "whisper", title: "Whisper only", precision: "≈97%", coverage: "≈95%", cpu: "High",
+      decoderOnly: { precision: "≈97%", coverage: "≈90%" },
       description: "Only local Whisper audio recognition; no context rules." }
   ];
   var DEFAULT_MODE = "auto";
