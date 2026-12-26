@@ -48,7 +48,8 @@
 
     for (var i = matches.length - 1; i >= 0; i--) {
       var match = matches[i];
-      var word = replacementAt ? replacementAt(i, match[0]) : match[0];
+      var anchor = match.index + match[0].indexOf("_");
+      var word = replacementAt ? replacementAt(i, match[0], anchor) : match[0];
       if (word === undefined) continue;
       var start = match.index;
       var stop = start + match[0].length;
@@ -56,7 +57,6 @@
       if (replacementAt && stop < text.length && /[.!?]$/.test(word) && word.endsWith(text.charAt(stop))) {
         word = word.slice(0, -1);
       }
-      var anchor = start + match[0].indexOf("_");
       while (part >= 0 && end > start) {
         var begin = end - parts[part].length;
         if (begin < stop) {

@@ -360,8 +360,27 @@ test("2. Repeated nonoverlapping cues resolve the active blank while overlapping
   assert.strictEqual(overlapSegment.textContent, raw);
 });
 
+test("Overlapping cues display only the positions where all active audio answers agree", async () => {
+  const h = makeHarness([done => done({ decision: { decisions: ["shit", "fuck", "shit", "shit"]
+    .map(word => ({ word, evidence: "candidate-score" })) } })]);
+  const raw = "say [__] and [__] now";
+  h.segments.push({ textContent: raw });
+  h.audio.setOptions({ whisperFirst: true });
+  h.addAudio(5);
+  h.audio.rememberTimedTextData({
+    tokens: [0, 1, 2, 3].map(i => ({ ...h.token(i, Math.floor(i / 2), 1 + i / 10),
+      context: raw, eventTokenIndex: i % 2, deterministicWord: "fuck" })),
+    timeline: [timedCue(raw, 0, 3, 0), timedCue(raw, 0.5, 4, 2)]
+  }, "track-a");
+  assert.strictEqual(h.segments[0].textContent, raw, "unconfirmed rules do not pin either cue");
+  await h.advance(0);
+  assert.strictEqual(h.segments[0].textContent, "say shit and [__] now");
+  h.video.currentTime = 3.5;
+  assert.strictEqual(h.renderCaption(raw), "say shit and shit now", "one active cue now");
+});
+
 test("Whisper first keeps only painted rules stable and still fills sibling slots", async () => {
-  for (const timing of ["early", "before frame", "hidden", "late"]) {
+  for (const timing of ["early", "before frame", "hidden", "hidden span", "restored tab", "late"]) {
     let reply;
     const h = makeHarness([callback => { reply = callback; }]);
     const raw = "say [__] and [__] now";
@@ -375,16 +394,20 @@ test("Whisper first keeps only painted rules stable and still fills sibling slot
     await h.advance(0);
     const frames = [];
     if (timing === "before frame") h.context.requestAnimationFrame = cb => frames.push(cb);
-    if (timing === "hidden") h.context.document.hidden = true;
-    if (timing !== "early") assert.strictEqual(h.renderCaption(raw), "say fuck and [__] now");
+    if (timing === "hidden" || timing === "restored tab") h.context.document.hidden = true;
+    if (timing === "hidden span") {
+      h.segments.push({ textContent: raw, checkVisibility() { return false; } });
+      h.listeners.visibilitychange();
+    } else if (timing !== "early") assert.strictEqual(h.renderCaption(raw), "say fuck and [__] now");
     h.context.document.hidden = false;
+    if (timing === "restored tab") h.listeners.visibilitychange();
     reply({ decision: { decisions: [
       { word: "shit", evidence: "candidate-score" }, { word: "fuck", evidence: "candidate-score" }
     ] } });
     await h.advance(0);
     frames.splice(0).forEach(cb => cb());
     h.context.requestAnimationFrame = cb => cb();
-    const shown = timing === "late" ? "say fuck and fuck now" : "say shit and fuck now";
+    const shown = timing === "late" || timing === "restored tab" ? "say fuck and fuck now" : "say shit and fuck now";
     if (timing !== "early") assert.strictEqual(h.segments[0].textContent, shown, timing);
     assert.strictEqual(h.renderCaption(raw), shown, timing + " on a rebuilt row");
     h.listeners.seeking();

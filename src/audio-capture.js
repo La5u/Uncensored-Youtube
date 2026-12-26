@@ -1336,7 +1336,33 @@
       }
     }
     var candidates = activeMatches.size ? activeMatches : matches;
-    return candidates.size === 1 ? candidates.values().next().value : null;
+    if (candidates.size === 1) return candidates.values().next().value;
+    if (!options.whisperFirst || activeMatches.size < 2) return null;
+
+    // Overlapping rows can repeat the visible phrase. Only show audio that
+    // agrees at this position in every active match. Never pin a guess here.
+    var alternatives = Array.from(activeMatches.values());
+    return alternatives[0].map(function agreedSlot(index, ordinal) {
+      var first = resolutionForTokenIndex(index);
+      if (!first || first.source !== "media" || !resolutionEnabled(first)) return undefined;
+      var agreed = alternatives.every(function sameAudio(candidate) {
+        var other = resolutionForTokenIndex(candidate[ordinal]);
+        return other && other.source === "media" && resolutionEnabled(other) && other.word === first.word;
+      });
+      return agreed ? index : undefined;
+    });
+  }
+
+  function markerVisible(entries, anchor) {
+    if (root.document.hidden) return false;
+    for (var entry of entries) {
+      if (anchor < entry.text.length) {
+        return !entry.segment.checkVisibility ||
+          entry.segment.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+      }
+      anchor -= entry.text.length;
+    }
+    return false;
   }
 
   function applyResolvedVisibleTimeline(visibleFrame) {
@@ -1345,14 +1371,16 @@
     var snapshot = captionSnapshot(segments, true);
     var mapping = visibleTokenMapping(snapshot.text);
     var parts = snapshot.entries.map(function original(entry) { return entry.text; });
-    var rendered = mapping ? root.UncensoredTimedText.replaceSegmentTokens(parts, function wordAt(ordinal) {
+    var rendered = mapping ? root.UncensoredTimedText.replaceSegmentTokens(parts, function wordAt(ordinal, marker, anchor) {
       var index = mapping[ordinal];
+      if (index === undefined) return undefined;
       var resolution = resolutionForTokenIndex(index);
       if (!resolution || !resolutionEnabled(resolution)) return undefined;
       // The audio cache can keep improving. Do not change a rule word already
       // shown in this playback, even when YouTube rebuilds the rolling rows.
-      if (visibleFrame && !root.document.hidden && options.whisperFirst && options.whisperEnabled &&
-          (resolution.source === "deterministic" || resolution.source === "context") && !displayedRules.has(index)) {
+      if (visibleFrame && options.whisperFirst && options.whisperEnabled && !displayedRules.has(index) &&
+          (resolution.source === "deterministic" || resolution.source === "context") &&
+          markerVisible(snapshot.entries, anchor)) {
         displayedRules.set(index, Object.assign({}, resolution));
       }
       return resolution.word;
@@ -1538,6 +1566,9 @@
   });
 
   root.UncensoredAudioInference = exports;
+  root.addEventListener("visibilitychange", function tabVisibilityChanged() {
+    if (!root.document.hidden && options.whisperFirst && resolvedTokens.size) scheduleVisibleCaptionResolution();
+  });
   root.addEventListener("yt-navigate-finish", function navigationFinished() {
     syncVideo(currentVideoId());
     if (pendingTokens.size || resolvedTokens.size) {
