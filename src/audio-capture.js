@@ -162,7 +162,9 @@
   // ── Local inference via extension host ──
 
   function bgMessage(type, data) {
-    var timeoutMs = 60000;
+    // The host allows 60 s queued, then 60 s to score or 30 s to preload.
+    // Leave room for transport so a caller retry can't duplicate a live job.
+    var timeoutMs = type === "transcribe" ? 125000 : type === "preload" ? 95000 : 60000;
     return new Promise(function bg(resolve, reject) {
       var message = Object.assign({ uncensoredWhisper: true, type: type }, data ? { data: data } : {});
       var resolved = false;

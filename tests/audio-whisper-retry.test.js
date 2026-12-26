@@ -1363,10 +1363,13 @@ async function hostTimeout() {
   const h = makeHarness([(callback) => {}]);
   h.start([h.token(0)]);
   await h.advance(0);
-  await h.advance(60000);
+  await h.advance(120000);
+  assert.strictEqual(h.messages.filter((message) => message.type === "transcribe").length, 1,
+    "do not duplicate a live transcription waiting behind a long job");
+  await h.advance(5000);
   await h.advance(250);
   assert.strictEqual(h.messages.filter((message) => message.type === "transcribe").length, 2);
-  await h.advance(60000);
+  await h.advance(125000);
   await h.advance(1000);
   assert.strictEqual(h.messages.filter((message) => message.type === "transcribe").length, 2);
   assert.strictEqual(h.audio.pendingTokenValues().length, 0);
