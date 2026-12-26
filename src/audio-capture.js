@@ -9,6 +9,12 @@
   var AUDIO_AFTER_SECONDS = 1.5;
   // Whisper encodes 30 s regardless, so one window serves every slot inside it.
   var WINDOW_SECONDS = 30;
+  // The player can advertise captions without ever requesting a track. Keep
+  // a bounded portion of its compressed prefetch until we know what to decode.
+  var EARLY_AUDIO_MS = 180000;
+  var EARLY_AUDIO_BYTES = 8 * 1024 * 1024;
+  var EARLY_AUDIO_SEGMENTS = 128;
+  var SLOT_GRACE_SECONDS = 1;
   var AUDIO_DECODE_TIMEOUT_MS = 15000;
   var WHISPER_RETRY_DELAY_MS = 250;
   var WHISPER_MAX_RETRIES = 1;
@@ -52,6 +58,7 @@
   var navigationGeneration = 0;
   var activeVideoId = "";
   var tokenMetadataKnown = false;
+  var earlyAudio = [];
   var mediaAudio = {
     videoId: "",
     segments: []
@@ -113,6 +120,7 @@
   function resetForNavigation() {
     navigationGeneration += 1;
     tokenMetadataKnown = false;
+    earlyAudio = [];
     pendingTokens.clear();
     resolvedTokens.clear();
     audioDecisions.clear();
@@ -346,6 +354,31 @@
     });
   }
 
+  function bufferEarlyAudio(detail) {
+    if (detail.buffer.byteLength > EARLY_AUDIO_BYTES) return;
+    var earliestMs = (playheadSeconds() - AUDIO_BEFORE_SECONDS - SLOT_GRACE_SECONDS) * 1000;
+    var bytes = 0;
+    var duration = 0;
+    var count = 0;
+    // Keep the nearest segments, including the lead-in to a just-started cue.
+    // Missing SABR timestamps still count towards the byte and segment caps.
+    earlyAudio.unshift(detail);
+    earlyAudio.sort(function byTime(a, b) { return (a.startMs || 0) - (b.startMs || 0); });
+    earlyAudio = earlyAudio.filter(function retain(segment, index, all) {
+      var ms = Math.max(0, segment.durationMs || 0);
+      if (Number.isFinite(segment.startMs)) {
+        if (ms && segment.startMs + ms <= earliestMs) return false;
+        if (index && all[index - 1].startMs === segment.startMs) return false;
+      }
+      if (bytes + segment.buffer.byteLength > EARLY_AUDIO_BYTES ||
+          duration + ms > EARLY_AUDIO_MS || count >= EARLY_AUDIO_SEGMENTS) return false;
+      bytes += segment.buffer.byteLength;
+      duration += ms;
+      count += 1;
+      return true;
+    });
+  }
+
   function setSabrAudioData(detail) {
     var segmentKey;
 
@@ -353,7 +386,11 @@
     syncVideo(detail && detail.videoId);
     var generation = navigationGeneration;
 
-    if (!detail || !(detail.buffer instanceof ArrayBuffer)) {
+    if (!options.whisperEnabled || !options.audioEnabled || !detail || !(detail.buffer instanceof ArrayBuffer)) {
+      return decodeQueue;
+    }
+    if (!tokenMetadataKnown) {
+      bufferEarlyAudio(detail);
       return decodeQueue;
     }
     if (!encodedSegmentNeeded(detail)) {
@@ -406,7 +443,8 @@
     var endTime;
     var needed = false;
 
-    if (!tokenMetadataKnown || !Number.isFinite(detail.startMs) || !Number.isFinite(detail.durationMs)) {
+    if (!pendingTokens.size) return false;
+    if (!Number.isFinite(detail.startMs) || !Number.isFinite(detail.durationMs)) {
       return true;
     }
     startTime = detail.startMs / 1000;
@@ -908,7 +946,7 @@
   // Slots the viewer has already passed are not scored and their audio is released;
   // they stay pending so seeking back makes them eligible again.
   function tokenPassed(token) {
-    return token.timeSeconds < playheadSeconds() - 1;
+    return token.timeSeconds < playheadSeconds() - SLOT_GRACE_SECONDS;
   }
 
   // Audio is needed for the 30 s before an unresolved upcoming slot, so it can share
@@ -971,9 +1009,7 @@
     mediaAudio.segments.sort(function sortSegments(left, right) {
       return left.startTime - right.startTime;
     });
-    mediaAudio.segments = mediaAudio.segments.filter(function keepNeededSegment(segment) {
-      return !tokenMetadataKnown || segmentNeeded(segment);
-    });
+    mediaAudio.segments = mediaAudio.segments.filter(segmentNeeded);
   }
 
   function scheduleWhisperQueue() {
@@ -1169,6 +1205,9 @@
     }
     captionTimeline = timeline;
     rememberTimedTextTokens(captionTokens);
+    var buffered = earlyAudio;
+    earlyAudio = [];
+    if (pendingTokens.size) buffered.forEach(setSabrAudioData);
     if (pendingTokens.size || resolvedTokens.size || canUseTextModel() && captionTokens.length) {
       watchVideoSeeks();
       scheduleVisibleCaptionResolution();
@@ -1478,6 +1517,7 @@
       if (data) rememberTimedTextData(data, trackId, nextOptions.videoId);
       else if (changed && tokenMetadataKnown) rememberTimedTextTokens(captionTokens);
       if (!options.whisperEnabled || !options.audioEnabled || tokenMetadataKnown && !pendingTokens.size) {
+        earlyAudio = [];
         mediaAudio.segments = [];
         closeAudioContext();
       } else if (pendingTokens.size && hasReadyWhisperToken()) {

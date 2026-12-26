@@ -82,6 +82,7 @@ function makeHarness(decode = () => Promise.resolve({ duration: 10 })) {
 
 async function timeoutAndModeRecovery() {
   const h = makeHarness((count) => count === 1 ? new Promise(() => {}) : Promise.resolve({ duration: 10 }));
+  h.track(5);
   const first = h.send(0);
   await h.flush();
   const timeout = Array.from(h.timers.values()).find((timer) => timer.delay === 15000);
@@ -103,6 +104,7 @@ async function staleNavigationQueue() {
   const old = deferred();
   const fresh = deferred();
   const h = makeHarness((count) => count === 1 ? old.promise : fresh.promise);
+  h.track(29);
   h.send(0, 1);
   await h.flush();
   h.send(10000, 2);
@@ -110,6 +112,7 @@ async function staleNavigationQueue() {
   const oldQueue = h.send(30000, 4);
   h.context.location.href = "https://www.youtube.com/watch?v=new";
   h.listeners["yt-navigate-finish"]();
+  h.track(15);
   const newQueue = h.send(10000, 5);
   assert.deepStrictEqual(h.calls, [1], "decode remains serial across navigation");
   old.resolve({ duration: 10 });
@@ -175,6 +178,7 @@ async function contextTimeNeedChanges() {
 async function retainedAndInflightDedup() {
   const decode = deferred();
   const h = makeHarness(() => decode.promise);
+  h.track(5);
   const first = h.send(0);
   await h.flush();
   h.track(5);
@@ -196,6 +200,7 @@ async function retainedAndInflightDedup() {
 async function evictionReplay() {
   for (const change of ["track", "mode"]) {
     const h = makeHarness();
+    h.track(5);
     await h.send(0);
     assert.strictEqual(h.audio.mediaAudio.segments.length, 1);
     if (change === "track") h.track(100);
@@ -216,7 +221,66 @@ async function evictionReplay() {
   }
 }
 
+async function beforeCaptions() {
+  const h = makeHarness();
+  for (let i = 0; i < 360; i++) {
+    h.video.currentTime = i * 10;
+    await h.send(i * 10000, i);
+  }
+  assert.strictEqual(h.calls.length, 0, "an hour without captions decodes nothing");
+  assert.strictEqual(h.audio.mediaAudio.segments.length, 0);
+  await h.send(3590000, 1);
+  h.track(3591);
+  await h.runQueue();
+  assert.deepStrictEqual(h.calls, [358 % 256, 1], "keep the lead-in, deduplicate a repeated segment");
+
+  for (const change of ["disable", "navigate", "clean"]) {
+    const old = makeHarness();
+    await old.send(0);
+    if (change === "disable") {
+      old.audio.setOptions({ audioEnabled: false });
+      old.audio.setOptions({ audioEnabled: true });
+    } else if (change === "navigate") {
+      old.context.location.href = "https://www.youtube.com/watch?v=new";
+      old.listeners["yt-navigate-finish"]();
+    } else old.audio.rememberTimedTextData({ tokens: [], timeline: [] }, "track-b");
+    old.track(5);
+    await old.runQueue();
+    assert.deepStrictEqual(old.calls, [], change + " discards pre-track audio");
+    await old.send(0, 2);
+    assert.deepStrictEqual(old.calls, [2], "eviction must allow replay");
+  }
+}
+
+async function boundedPrefetch() {
+  const duration = makeHarness();
+  for (let i = 29; i >= 0; i--) await duration.send(i * 10000, i);
+  duration.track(185);
+  await duration.audio.setSabrAudioData(null);
+  assert.deepStrictEqual(duration.calls, [15, 16, 17], "keep the nearest three minutes of prefetch");
+
+  const bytes = makeHarness();
+  for (let i = 0; i < 12; i++) {
+    const buffer = new ArrayBuffer(1024 * 1024);
+    new Uint8Array(buffer)[0] = i;
+    await bytes.audio.setSabrAudioData({ buffer, startMs: i * 1000, durationMs: 1000 });
+  }
+  bytes.track(11);
+  await bytes.audio.setSabrAudioData(null); // Wait for the entire serialized decode queue.
+  assert.deepStrictEqual(bytes.calls, [0, 1, 2, 3, 4, 5, 6, 7], "cap prefetch at 8 MiB");
+
+  const count = makeHarness();
+  for (let i = 0; i < 200; i++) {
+    await count.audio.setSabrAudioData({ buffer: new ArrayBuffer(1), startMs: i, durationMs: null });
+  }
+  count.track(1);
+  await count.send(10000);
+  assert.strictEqual(count.calls.length, 128, "unknown durations still have a hard segment cap");
+}
+
 (async function main() {
+  await beforeCaptions();
+  await boundedPrefetch();
   await timeoutAndModeRecovery();
   await staleNavigationQueue();
   await queuedNeedChanges();
