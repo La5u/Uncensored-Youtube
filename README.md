@@ -9,10 +9,10 @@ Use the popup switch to stop all processing. The slider defaults to **Automatic*
 
 | Mode | Behavior | CPU load |
 | --- | --- | --- |
-| Rules only | Fill from caption context; uncertain slots abstain. | Minimal |
-| Rules first | Rules fill what they can; Whisper scores only unfilled or ambiguous slots. | Moderate |
+| Rules only | Use caption context and leave uncertain slots blank. | Minimal |
+| Rules first | Let Whisper check slots the text model cannot confidently fill. | Moderate |
 | Automatic | Selects a mode for the next video based on device speed. | Moderate or high |
-| Whisper first | Rules fill instantly and Whisper checks every slot. | High |
+| Whisper first | Check every slot with Whisper and use rules if audio is still pending at display time. | High |
 | Whisper only | Local Whisper only. | High |
 
 Automatic starts with **Rules first**. After five timed windows, it selects **Whisper first** if the median of the last 15 windows fits within 0.74 s per window plus 0.64 s per blank. Timings are device-specific and exclude the first window after model load. The popup shows “measuring” during calibration.
@@ -41,7 +41,7 @@ The canonical snapshot is [`docs/evaluation-metrics.json`](docs/evaluation-metri
 
 Development rows are in-sample.
 No held-out test score is available.
-Rows marked stale/superseded describe older versions of the code. Current evaluator fingerprints: rules 4356:39:d9bx96, aux 7bu55f, engine vtg6vh.
+Rows marked stale/superseded describe older versions of the code. Current evaluator fingerprints: rules 4356:39:d9bx96, aux 7bu55f, engine 2o24hq.
 <!-- evaluation-metrics:end -->
 
 The later [frozen audio comparison](docs/FROZEN_AUDIO_EXPERIMENT.md) is documented
@@ -77,20 +77,24 @@ differences can still introduce alignment error.
 - `sabr-parser.js` extracts audio already downloaded for playback.
 - `audio-capture.js` decodes only token-adjacent audio, queues inference, and
   reapplies results when YouTube redraws its rolling caption rows.
-- `background.js`, `offscreen.js`, and `whisper-module-worker.js` keep Whisper
-  off the page thread. Chromium uses an offscreen document; Firefox uses its
-  background page.
+- `inference-host.js` runs text scoring and Whisper in separate workers shared
+  by tabs. Chromium uses an offscreen document and Firefox uses its background
+  page. Each text request sends at most 12 tokens on each side of a blank.
+  The bundled SIMD kernel is optional. JavaScript runs in the same worker
+  when SIMD is unavailable.
 
 Caption, audio, and DOM state are scoped by video, track, and navigation
-generation. In hybrid mode, deterministic rules provide immediate provisional
-fills while full-vocabulary Whisper checks every slot. In Whisper first, a word
-already displayed from the rules stays on screen if Whisper later disagrees.
-Rules-only mode continues to
-apply the full deterministic rule set. Decoding and
-the model stop when captions contain no censored slots.
+generation. In Whisper first, original blanks stay in the caption response
+until audio is available. If a rule is needed when a cue first appears, the
+displayed word stays stable until a seek, track change or mode switch.
+Rules only and Rules first use deterministic rules if text scoring fails.
+
+While waiting for captions, the extension buffers up to 180 seconds of
+compressed audio (8 MiB or 128 segments maximum). Decoding starts only for
+pending slots and stops when the track has no blanks.
 Decoded segments are discarded when no pending token needs them.
-Transport/inference failures get at most one retry after 250 ms; valid empty
-Whisper decisions remain abstentions. Superseded navigation, track, seek, or
+Whisper transport or inference failures get at most one retry after 250 ms.
+Valid empty decisions remain abstentions. Superseded navigation, track, seek, or
 mode requests do not retry or apply stale results. A host timeout does not cancel
 inference already running in the worker.
 

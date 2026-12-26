@@ -1,8 +1,8 @@
 (function buildTextModel() {
   "use strict";
-  // Compact pure-JS bidirectional Transformer cloze classifier distilled from ELECTRA-small
-  // over clean synthetic + unlabeled YouTube auto-captions. Runs with zero WASM/ONNX dependencies
-  // so Rules-only and the Rules-first scheduler skip-gate execute before Whisper loads.
+  // Compact bidirectional Transformer cloze classifier distilled from ELECTRA-small
+  // over clean synthetic + unlabeled YouTube auto-captions. The extension's
+  // text worker optionally accelerates linear layers independently of Whisper.
   var root = typeof globalThis !== "undefined" ? globalThis : this;
   var STREAM_RE = /\[\s*__\s*\]|>>|[.!?]+|,|[a-z0-9]+(?:['’][a-z0-9]+)*/giu;
 
@@ -176,6 +176,52 @@
     }
   }
 
+  // The local SIMD kernel multiplies two rows at a time in double precision.
+  // Cache each immutable weight matrix once per worker. See tools/text-linear.wat.
+  function withSimd(model, kernel) {
+    var memory = kernel.memory;
+    var values = new Float64Array(memory.buffer);
+    var matrices = new WeakMap();
+    var next = 1024; // The first two 4 KiB regions are input and output.
+
+    function pack(W, b, inDim, outDim) {
+      var start = next;
+      var end = start + (inDim + 1) * (outDim + outDim % 2);
+      if (end > values.length) {
+        try {
+          memory.grow(Math.ceil((end - values.length) * 8 / 65536));
+          values = new Float64Array(memory.buffer);
+        } catch (error) {
+          return null; // A larger future model can still use the JS implementation.
+        }
+      }
+      for (var o = 0; o < outDim; o += 2) {
+        values[next++] = b[o];
+        values[next++] = o + 1 < outDim ? b[o + 1] : 0;
+        for (var i = 0; i < inDim; i++) {
+          values[next++] = W[o * inDim + i];
+          values[next++] = o + 1 < outDim ? W[(o + 1) * inDim + i] : 0;
+        }
+      }
+      return { start: start * 8, end: end * 8 };
+    }
+
+    function linear(x, xOff, W, b, inDim, outDim, out, outOff) {
+      var matrix = matrices.get(W);
+      if (matrix === undefined) {
+        matrix = inDim > 0 && inDim <= 512 && inDim % 4 === 0 && outDim > 0 && outDim <= 512
+          ? pack(W, b, inDim, outDim) : null;
+        matrices.set(W, matrix);
+      }
+      if (!matrix) return addLinearRow(x, xOff, W, b, inDim, outDim, out, outOff);
+      values.set(x.subarray(xOff, xOff + inDim));
+      kernel.linear(matrix.start, matrix.end, inDim * 8);
+      out.set(values.subarray(512, 512 + outDim), outOff);
+    }
+
+    return Object.freeze(Object.assign({}, model, { linear: linear }));
+  }
+
   // Residual kernel-3 conv1d with LayerNorm: h += gelu(conv1d(norm(h)))
   function residualConv3(h, T, W, nw, nb, cw, cb) {
     var normed = new Float32Array(T * W);
@@ -208,7 +254,7 @@
   // Pre-LN multi-head self-attention + GELU FFN block.
   // When `tStart`/`tEnd` narrow the query range (final layer only reads center 3 positions),
   // skips attention/output/FFN work on unused tokens with identical mathematical output.
-  function transformerBlock(h, padMask, T, D, heads, m, prefix, tStart, tEnd) {
+  function transformerBlock(h, padMask, T, D, heads, m, prefix, tStart, tEnd, linear) {
     var hd = D / heads;
     var invSqrt = 1 / Math.sqrt(hd);
     var n1 = new Float32Array(T * D);
@@ -227,7 +273,7 @@
     for (t = 0; t < T; t += 1) {
       if (!padMask[t] && (t < tStart || t >= tEnd)) continue;
       layerNorm(h, t * D, D, m[prefix + "n1.weight"], m[prefix + "n1.bias"], n1, t * D);
-      addLinearRow(n1, t * D, qkvW, qkvB, D, 3 * D, qkv, t * 3 * D);
+      linear(n1, t * D, qkvW, qkvB, D, 3 * D, qkv, t * 3 * D);
     }
 
     for (head = 0; head < heads; head += 1) {
@@ -266,17 +312,18 @@
     var projRow = new Float32Array(D);
     var n2 = new Float32Array(D);
     for (t = tStart; t < tEnd; t += 1) {
-      addLinearRow(attnOut, t * D, oW, oB, D, D, projRow, 0);
+      linear(attnOut, t * D, oW, oB, D, D, projRow, 0);
       for (d = 0; d < D; d += 1) h[t * D + d] += projRow[d];
       layerNorm(h, t * D, D, n2W, n2B, n2, 0);
-      addLinearRow(n2, 0, fc1W, fc1B, D, ffnDim, ffnBuf, 0);
+      linear(n2, 0, fc1W, fc1B, D, ffnDim, ffnBuf, 0);
       for (i = 0; i < ffnDim; i += 1) ffnBuf[i] = gelu(ffnBuf[i]);
-      addLinearRow(ffnBuf, 0, fc2W, fc2B, ffnDim, D, projRow, 0);
+      linear(ffnBuf, 0, fc2W, fc2B, ffnDim, D, projRow, 0);
       for (o = 0; o < D; o += 1) h[t * D + o] += projRow[o];
     }
   }
 
   function forwardOne(m, model, ids, s3, s4) {
+    var linear = model.linear || addLinearRow;
     var T = model.seqLen;
     var dim = model.dim;
     var sdim = model.sdim;
@@ -297,7 +344,7 @@
       var o3 = i3 * sdim, sc3 = s3e.scale[i3];
       var o4 = i4 * sdim, sc4 = s4e.scale[i4];
       for (d = 0; d < sdim; d += 1) x[xOff + dim + d] = s3e.q[o3 + d] * sc3 + s4e.q[o4 + d] * sc4 + pos[xOff + dim + d];
-      addLinearRow(x, xOff, m["proj.weight"], m["proj.bias"], inDim, W, h, t * W);
+      linear(x, xOff, m["proj.weight"], m["proj.bias"], inDim, W, h, t * W);
       for (d = 0; d < W; d += 1) h[t * W + d] = gelu(h[t * W + d]);
     }
 
@@ -308,7 +355,7 @@
     for (var layer = 0; layer < model.layers; layer += 1) {
       var isLast = layer === model.layers - 1;
       transformerBlock(h, padMask, T, W, model.heads, m, "blocks." + layer + ".",
-        isLast ? c - 1 : 0, isLast ? c + 2 : T);
+        isLast ? c - 1 : 0, isLast ? c + 2 : T, linear);
     }
 
     var cat = new Float32Array(W * 3);
@@ -319,7 +366,7 @@
 
     var C = model.words.length;
     var logits = new Float32Array(C);
-    addLinearRow(cat, 0, m["head.weight"], m["head.bias"], W * 3, C, logits, 0);
+    linear(cat, 0, m["head.weight"], m["head.bias"], W * 3, C, logits, 0);
     var invT = 1 / m.temp;
     var maxL = -Infinity, sum = 0;
     for (d = 0; d < C; d += 1) {
@@ -403,13 +450,19 @@
     return { stream: stream, blankOffsets: blankOffsets };
   }
 
-  function scoreAt(model, prepared, tokenIndex) {
+  function slicesAt(win, prepared, tokenIndex) {
     if (!prepared || tokenIndex < 0 || tokenIndex >= prepared.blankOffsets.length) return null;
     var pos = prepared.blankOffsets[tokenIndex];
-    var win = model.win;
-    var left = prepared.stream.slice(Math.max(0, pos - win), pos);
-    var right = prepared.stream.slice(pos + 1, pos + 1 + win);
-    var probs = scoreSlices(model, left, right);
+    return {
+      left: prepared.stream.slice(Math.max(0, pos - win), pos),
+      right: prepared.stream.slice(pos + 1, pos + 1 + win)
+    };
+  }
+
+  function scoreAt(model, prepared, tokenIndex) {
+    var slices = slicesAt(model.win, prepared, tokenIndex);
+    if (!slices) return null;
+    var probs = scoreSlices(model, slices.left, slices.right);
     var best = top(model, probs);
     return { tokenIndex: tokenIndex, word: best.word, p: best.p, probs: probs };
   }
@@ -443,12 +496,14 @@
     RULES_FIRST_SKIP_THRESHOLD: RULES_FIRST_SKIP_THRESHOLD,
     RULES_FIRST_AGREE_THRESHOLD: RULES_FIRST_AGREE_THRESHOLD,
     parse: parse,
+    withSimd: withSimd,
     load: load,
     tokenizeStream: tokenizeStream,
     encodeSlices: encodeSlices,
     forward: forward,
     scoreSlices: scoreSlices,
     prepareTrack: prepareTrack,
+    slicesAt: slicesAt,
     scoreAt: scoreAt,
     scoreTrack: scoreTrack,
     top: top,

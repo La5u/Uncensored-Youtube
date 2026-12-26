@@ -33,7 +33,7 @@
       return offscreen.createDocument({
         url: "src/offscreen.html",
         reasons: ["WORKERS"],
-        justification: "Run local Whisper inference"
+        justification: "Run local caption and speech inference"
       });
     }).catch(function resetOffscreen(error) {
       offscreenReady = null;
@@ -55,16 +55,24 @@
     });
   }
 
-  // ── Whisper worker relay ──
+  // Rules-only tabs do not hold the audio host open. Keep it alive across the
+  // gaps between their individual text requests, including concurrent tabs.
+  var textRequests = 0;
+  var textIdleTimer = null;
 
-  var whisperWorker = null;
-  var whisperNextId = 1;
-  var whisperPending = new Map();
+  function finishTextRequest() {
+    textRequests -= 1;
+    if (textRequests || activeTabs.size) return;
+    textIdleTimer = setTimeout(function afterTextQueue() {
+      textIdleTimer = null;
+      closeIdleHost();
+    }, 5000);
+  }
 
   function closeIdleHost() {
-    if (activeTabs.size || offscreenClosing) return;
+    if (activeTabs.size || textRequests || textIdleTimer !== null || offscreenClosing) return;
     if (!useOffscreen) {
-      if (whisperWorker || whisperPending.size) resetWhisperWorker("Extension host stopped");
+      root.UncensoredInferenceHost.shutdown();
       return;
     }
 
@@ -82,63 +90,6 @@
       });
     }).catch(function ignoreCloseError() {}).finally(function closed() {
       offscreenClosing = null;
-    });
-  }
-
-  function resetWhisperWorker(message) {
-    var error = new Error(message || "Worker error");
-    var worker = whisperWorker;
-
-    whisperWorker = null;
-    if (worker) {
-      worker.terminate();
-    }
-    whisperPending.forEach(function rejectPending(reject) {
-      reject(error);
-    });
-    whisperPending.clear();
-  }
-
-  function startWhisperWorker() {
-    if (whisperWorker) return Promise.resolve(whisperWorker);
-    try {
-      whisperWorker = new Worker(runtime.runtime.getURL("src/whisper-module-worker.js"), { type: "module" });
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    var worker = whisperWorker;
-    worker.onmessage = function onWorkerMessage(event) {
-      var message = event.data || {};
-      var pending = whisperPending.get(message.id);
-      if (pending) {
-        whisperPending.delete(message.id);
-        pending(message.ok ? (message.decision || message) : new Error(message.error || "Worker failed"));
-      }
-    };
-    worker.onerror = function onWorkerError() {
-      if (whisperWorker === worker) resetWhisperWorker("Worker error");
-    };
-    return Promise.resolve(worker);
-  }
-
-  function postToWorker(type, data, transfer, timeoutMs) {
-    var id = whisperNextId;
-    whisperNextId += 1;
-    return startWhisperWorker().then(function workerReady(worker) {
-      return new Promise(function waitForResponse(resolve, reject) {
-        var timeout = setTimeout(function workerTimedOut() {
-          resetWhisperWorker("Worker timed out");
-        }, timeoutMs || 60000);
-        whisperPending.set(id, function handleResponse(value) {
-          clearTimeout(timeout);
-          if (value instanceof Error) {
-            reject(value);
-          } else {
-            resolve(value);
-          }
-        });
-        worker.postMessage(Object.assign({ id: id, type: type }, data), transfer || []);
-      });
     });
   }
 
@@ -191,42 +142,26 @@
         });
         return true;
       }
-      if (message.type === "loadTextModel") {
-        fetch(runtime.runtime.getURL("src/models/text-model.bin")).then(function read(response) {
-          if (!response.ok) throw new Error("HTTP " + response.status);
-          return response.arrayBuffer();
-        }).then(function loaded(buffer) {
-          sendResponse({ ok: true, buffer: buffer });
-        }, function failed(error) {
-          sendResponse({ error: error && (error.message || String(error)) });
-        });
-        return true;
-      }
-      var whisperTabId = senderTabId(sender);
-      if (typeof whisperTabId === "number") activeTabs.add(whisperTabId);
-
-      if (useOffscreen) {
-        postOffscreen("whisper", {
-          type: message.type,
-          data: message.data
-        }).then(sendResponse, function failed(error) {
-          sendResponse({ error: error && (error.message || String(error)) });
-        });
-        return true;
+      var isText = message.type === "loadTextModel" || message.type === "scoreText";
+      if (isText) {
+        textRequests += 1;
+        if (textIdleTimer !== null) clearTimeout(textIdleTimer);
+        textIdleTimer = null;
+      } else if (message.type === "preload" || message.type === "transcribe") {
+        var whisperTabId = senderTabId(sender);
+        if (typeof whisperTabId === "number") activeTabs.add(whisperTabId);
+      } else {
+        return;
       }
 
-      if (message.type === "preload" || message.type === "transcribe") {
-        var transfer = message.type === "transcribe" && message.data && message.data.audio
-          ? [message.data.audio] : null;
-        postToWorker(message.type, message.data, transfer,
-          message.type === "preload" ? 30000 : 60000
-        ).then(function resolved(result) {
-          sendResponse(result);
-        }, function failed(error) {
-          sendResponse({ error: error && (error.message || String(error)) });
-        });
-        return true;
-      }
+      var result = useOffscreen
+        ? postOffscreen("inference", { type: message.type, data: message.data })
+        : root.UncensoredInferenceHost.request(message.type, message.data);
+      if (isText) result = result.finally(finishTextRequest);
+      result.then(sendResponse, function failed(error) {
+        sendResponse({ error: error && (error.message || String(error)) });
+      });
+      return true;
     });
 
   var tabs = root.chrome && root.chrome.tabs || runtime.tabs;

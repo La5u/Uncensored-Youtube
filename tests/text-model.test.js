@@ -4,6 +4,8 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const { Worker } = require("node:worker_threads");
+const { once } = require("node:events");
 const textModel = require("../src/text-model");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -59,13 +61,37 @@ test("shipped text-model.bin loads, scores track slots, and agrees with prepareT
   assert.ok(Math.abs(single.p - all[1].p) < 1e-6);
 });
 
+test("Real worker scores match every JS probability with SIMD on or unavailable", async (t) => {
+  const model = textModel.parse(fs.readFileSync(SHIPPED_BIN));
+  const track = textModel.prepareTrack(["[__] you.", "What the [ __ ] are you [__] doing?", "oh [__]"]);
+  for (const simd of [true, false]) {
+    const worker = new Worker(path.join(__dirname, "text-model-worker.mjs"), { workerData: { simd } });
+    t.after(() => worker.terminate());
+    async function request(message) {
+      const response = once(worker, "message");
+      worker.postMessage(message);
+      const [result] = await response;
+      assert.equal(result.id, message.id);
+      assert.equal(result.ok, true, result.error);
+      return result;
+    }
+    // A cold worker may receive a score first after the browser closed an idle host.
+    for (const i of [1, 0, 3, 2]) {
+      const slice = textModel.slicesAt(model.win, track, i);
+      const { decision } = await request({ id: i, type: "scoreText", ...slice });
+      const { word, p, probs } = textModel.scoreAt(model, track, i);
+      assert.deepEqual(decision, { word, p, probs });
+    }
+    assert.deepEqual(await request({ id: 4, type: "loadTextModel" }),
+      { id: 4, ok: true, win: model.win, models: 2, simd });
+  }
+});
+
 test("audio-capture uses text-model in Rules-only and Rules-first, and falls back when load fails", async () => {
   const textModelSource = fs.readFileSync(path.join(ROOT, "src/text-model.js"), "utf8");
   const audioSource = fs.readFileSync(path.join(ROOT, "src/audio-capture.js"), "utf8");
-  const modelBytes = fs.readFileSync(SHIPPED_BIN);
-  const realBuf = modelBytes.buffer.slice(modelBytes.byteOffset, modelBytes.byteOffset + modelBytes.byteLength);
-
-  async function runScenario(fetchOk, mode) {
+  const model = textModel.parse(fs.readFileSync(SHIPPED_BIN));
+  async function runScenario(loadOk, mode) {
     const timers = [];
     const posted = [];
     const bgMessages = [];
@@ -80,18 +106,22 @@ test("audio-capture uses text-model in Rules-only and Rules-first, and falls bac
       addEventListener() {},
       requestAnimationFrame(cb) { cb(); },
       MutationObserver: class { observe() {} disconnect() {} },
-      setTimeout(cb) { timers.push(cb); return timers.length; },
+      setTimeout(cb, delay) { if (!delay) timers.push(cb); return timers.length; },
       clearTimeout() {},
       postMessage(msg) { posted.push(msg); },
-      fetch() {
-        return fetchOk
-          ? Promise.resolve({ ok: true, arrayBuffer: () => Promise.resolve(realBuf) })
-          : Promise.resolve({ ok: false, status: 404 });
-      },
+      fetch() { throw new Error("The page must never fetch weights"); },
       browser: {
         runtime: {
           getURL(p) { return "moz-extension://test/" + p; },
-          sendMessage(msg) { bgMessages.push(msg); return Promise.resolve({ ok: true, ready: true }); }
+          async sendMessage(msg) {
+            bgMessages.push(msg);
+            if (msg.type === "loadTextModel") return loadOk ? { ok: true, win: model.win } : { error: "missing model" };
+            if (msg.type === "scoreText") {
+              const probs = textModel.scoreSlices(model, msg.data.left, msg.data.right);
+              return { ...textModel.top(model, probs), probs };
+            }
+            return { ok: true, ready: true };
+          }
         }
       },
       UncensoredRules: require("../src/rules")
@@ -122,6 +152,8 @@ test("audio-capture uses text-model in Rules-only and Rules-first, and falls bac
   const rulesOnly = await runScenario(true, { rulesEnabled: true, whisperEnabled: false, whisperFirst: false });
   assert.equal(rulesOnly.caption, "what the fuck are you doing");
   assert.equal(rulesOnly.pending.length, 0);
+  assert.deepEqual(rulesOnly.bgMessages.map(m => m.type), ["loadTextModel", "scoreText", "scoreText"]);
+  assert.deepEqual(Array.from(rulesOnly.bgMessages[1].data.right), ["are", "you", "doing", "oh", "[__]", "man"]);
   assert.ok(rulesOnly.posted.some((m) => m.uncensoredWhisperResolution && JSON.parse(m.uncensoredWhisperResolution).source === "text-model"));
 
   // Rules-first skips Whisper on high-confidence slot #0 and keeps uncertain slot #1 pending for Whisper.
@@ -135,90 +167,8 @@ test("audio-capture uses text-model in Rules-only and Rules-first, and falls bac
   assert.equal(fallback.caption, "what the fuck are you doing");
   assert.deepEqual(Array.from(fallback.pending, (t) => t.tokenIndex), [1]);
 
-  // Rules-first shows a provisional Rules-only fill while waiting for Whisper on slots
-  // between Rules-only (0.87) and Rules-first skip (0.94), so it never shows less than Rules-only.
-  const provTimers = [];
-  const provPosted = [];
-  const provSeg = { textContent: "piece of [__] right now", contains() { return false; } };
-  const provCtx = {
-    URL, Float32Array, Int32Array, Uint8Array, Int8Array, DataView, ArrayBuffer, TextDecoder, Map, Set, Promise, Math, console,
-    location: { href: "https://www.youtube.com/watch?v=provtest" },
-    document: {
-      querySelector(sel) { return sel === "video" ? { currentTime: 0, addEventListener() {}, removeEventListener() {} } : {}; },
-      querySelectorAll(sel) { return sel === ".ytp-caption-segment" ? [provSeg] : []; }
-    },
-    addEventListener() {},
-    requestAnimationFrame(cb) { cb(); },
-    MutationObserver: class { observe() {} disconnect() {} },
-    setTimeout(cb) { provTimers.push(cb); return provTimers.length; },
-    clearTimeout() {},
-    postMessage(msg) { provPosted.push(msg); },
-    browser: { runtime: { getURL(p) { return "moz-extension://test/" + p; }, sendMessage() { return Promise.resolve({ ok: true, ready: true }); } } },
-    UncensoredRules: require("../src/rules"),
-    UncensoredTextModel: Object.assign({}, textModel, {
-      defaultModel: { models: [{}] },
-      prepareTrack: () => ({ stream: ["[__]"], blankOffsets: [0] }),
-      scoreAt: () => ({ tokenIndex: 0, word: "shit", p: 0.90, probs: new Float32Array(65) })
-    })
-  };
-  provCtx.UncensoredTimedText = require("../src/timedtext");
-  vm.createContext(provCtx);
-  vm.runInContext(audioSource, provCtx);
-  provCtx.UncensoredAudioInference.setOptions({ videoId: "provtest", audioEnabled: true, rulesEnabled: true, whisperEnabled: true, whisperFirst: false });
-  provCtx.UncensoredAudioInference.rememberTimedTextData({
-    tokens: [{ tokenIndex: 0, eventIndex: 0, eventTokenIndex: 0, timeSeconds: 5, context: "piece of [__] right now", deterministicWord: "", deterministicAmbiguous: false }],
-    timeline: [{ eventIndex: 0, startTime: 0, endTime: 8, text: "piece of [__] right now", firstTokenIndex: 0, tokenCount: 1 }]
-  }, "lang=en&kind=asr", "provtest");
-  for (let step = 0; step < 6; step += 1) {
-    await Promise.resolve();
-    while (provTimers.length) provTimers.shift()();
-  }
-  assert.equal(provSeg.textContent, "piece of shit right now");
-  assert.deepEqual(Array.from(provCtx.UncensoredAudioInference.pendingTokenValues(), (t) => t.tokenIndex), [0]);
-  assert.ok(provPosted.some((m) => m.uncensoredWhisperResolution && JSON.parse(m.uncensoredWhisperResolution).source === "text-model-provisional"));
-
-  // Firefox MV3 content scripts load text-model.bin via background.js when content-script fetch is blocked.
-  const bgTimers = [];
-  const bgSeg = { textContent: "what the [__] are you doing", contains() { return false; } };
-  const bgCtx = {
-    URL, Float32Array, Int32Array, Uint8Array, Int8Array, DataView, ArrayBuffer, TextDecoder, Map, Set, Promise, Math, console,
-    location: { href: "https://www.youtube.com/watch?v=bgtest" },
-    document: {
-      querySelector(sel) { return sel === "video" ? { currentTime: 0, addEventListener() {}, removeEventListener() {} } : {}; },
-      querySelectorAll(sel) { return sel === ".ytp-caption-segment" ? [bgSeg] : []; }
-    },
-    addEventListener() {},
-    requestAnimationFrame(cb) { cb(); },
-    MutationObserver: class { observe() {} disconnect() {} },
-    setTimeout(cb) { bgTimers.push(cb); return bgTimers.length; },
-    clearTimeout() {},
-    postMessage() {},
-    fetch() { return Promise.reject(new Error("cross-compartment wrapper")); },
-    browser: {
-      runtime: {
-        getURL(p) { return "moz-extension://test/" + p; },
-        sendMessage(msg) {
-          if (msg.type === "loadTextModel") return Promise.resolve({ ok: true, buffer: realBuf });
-          return Promise.resolve({ ok: true, ready: true });
-        }
-      }
-    },
-    UncensoredRules: require("../src/rules")
-  };
-  bgCtx.UncensoredTimedText = require("../src/timedtext");
-  vm.createContext(bgCtx);
-  vm.runInContext(textModelSource, bgCtx);
-  vm.runInContext(audioSource, bgCtx);
-  bgCtx.UncensoredAudioInference.setOptions({ videoId: "bgtest", audioEnabled: false, rulesEnabled: true, whisperEnabled: false, whisperFirst: false });
-  bgCtx.UncensoredAudioInference.rememberTimedTextData({
-    tokens: [{ tokenIndex: 0, eventIndex: 0, eventTokenIndex: 0, timeSeconds: 5, context: "what the [__] are you doing", deterministicWord: "fuck", deterministicAmbiguous: false }],
-    timeline: [{ eventIndex: 0, startTime: 0, endTime: 8, text: "what the [__] are you doing", firstTokenIndex: 0, tokenCount: 1 }]
-  }, "lang=en&kind=asr", "bgtest");
-  for (let step = 0; step < 12; step += 1) {
-    await Promise.resolve();
-    while (bgTimers.length) bgTimers.shift()();
-  }
-  assert.equal(bgSeg.textContent, "what the fuck are you doing");
+  assert.equal(fallback.pending[0].textModelPending, false);
+  assert.equal(fallback.bgMessages.some(m => m.type === "scoreText"), false);
 });
 
 test("exported int8 text-model binary matches PyTorch quantized reference within 1e-4", (t) => {

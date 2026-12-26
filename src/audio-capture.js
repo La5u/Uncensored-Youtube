@@ -51,7 +51,7 @@
   var whisperModelState = "idle";
   var whisperWorkerId;
   var textModelState = "idle";
-  var textModelInstance = null;
+  var textModelWindow = 0;
   var textModelPrepared = null;
   var textModelScores = new Map();
   var textModelQueueScheduled = false;
@@ -129,6 +129,7 @@
     failedTokens.clear();
     textModelPrepared = null;
     textModelScores.clear();
+    if (textModelState === "failed") textModelState = "idle";
     retryAudio.clear();
     renderedCaptions = new WeakMap();
     mediaAudio.videoId = "";
@@ -157,7 +158,7 @@
     return true;
   }
 
-  // ── Whisper via extension host ──
+  // ── Local inference via extension host ──
 
   function bgMessage(type, data) {
     var timeoutMs = 60000;
@@ -168,7 +169,7 @@
         if (!resolved) {
           resolved = true;
           debugLog("bgMessage timeout", { type: type });
-          reject(new Error("Whisper host timed out"));
+          reject(new Error("Inference host timed out"));
         }
       }, timeoutMs);
 
@@ -177,7 +178,7 @@
           resolved = true;
           root.clearTimeout(timer);
           if (!response || response.error) {
-            reject(new Error(response && response.error || "No Whisper host response"));
+            reject(new Error(response && response.error || "No inference host response"));
           } else {
             resolve(response);
           }
@@ -190,7 +191,7 @@
             if (!resolved) {
               resolved = true;
               root.clearTimeout(timer);
-              reject(error instanceof Error ? error : new Error(String(error || "Whisper host failed")));
+              reject(error instanceof Error ? error : new Error(String(error || "Inference host failed")));
             }
           });
           return;
@@ -665,26 +666,15 @@
       decision.headAttemptGeneration === headAttemptGeneration;
   }
 
-  // ── Pure-JS text model (Rules-only & Rules-first skip-gate) ──
+  // ── Text model (Rules-only & Rules-first skip gate) ──
 
   function textModelApi() {
     return root.UncensoredTextModel || null;
   }
 
   function canUseTextModel() {
-    var api = textModelApi();
-    if (!api || !options.rulesEnabled || options.whisperFirst || textModelState === "failed") return false;
-    if (textModelState === "ready") return true;
-    if (api.defaultModel) {
-      textModelInstance = api.defaultModel;
-      textModelState = "ready";
-      return true;
-    }
-    if (!runtime || !runtime.runtime || !runtime.runtime.getURL) {
-      textModelState = "failed";
-      return false;
-    }
-    return true;
+    return Boolean(textModelApi() && options.rulesEnabled && !options.whisperFirst &&
+      textModelState !== "failed" && runtime && runtime.runtime && runtime.runtime.sendMessage);
   }
 
   function hasReadyWhisperToken() {
@@ -695,60 +685,49 @@
     return ready;
   }
 
+  function textModelFailed(error) {
+    textModelState = "failed";
+    debugLog("text model unavailable", error && error.message);
+    // Release every pending gate, including later slots that have no score yet.
+    if (options.rulesEnabled && !options.whisperFirst) {
+      rememberTimedTextTokens(captionTokens.filter(function unscored(token) {
+        return !textModelScores.has(token.cacheKey);
+      }));
+    }
+  }
+
   function ensureTextModel() {
     if (!canUseTextModel() || textModelState !== "idle") return;
-    var api = textModelApi();
-    var url = runtime.runtime.getURL("src/models/text-model.bin");
+    var navigation = navigationGeneration;
     textModelState = "loading";
-    bgMessage("loadTextModel").then(function fromBackground(response) {
-      if (response && response.buffer && response.buffer.byteLength) {
-        try {
-          return { model: api.parse(response.buffer), error: "" };
-        } catch (error) {
-          return { model: null, error: error && (error.message || String(error)) || "parse failed" };
-        }
-      }
-      return typeof root.fetch === "function"
-        ? api.load(url)
-        : { model: null, error: "fetch unavailable" };
-    }, function bgFailed() {
-      return typeof root.fetch === "function"
-        ? api.load(url)
-        : { model: null, error: "loadTextModel failed" };
-    }).then(function loaded(result) {
-      if (result && result.model) {
-        textModelInstance = result.model;
-        textModelState = "ready";
-        debugLog("text model loaded", { models: result.model.models.length });
-        if (captionTokens.length && canUseTextModel()) scheduleTextModelQueue();
-      } else {
-        textModelState = "failed";
-        debugLog("text model unavailable", result && result.error);
-        if (captionTokens.length) rememberTimedTextTokens(captionTokens);
-      }
+    bgMessage("loadTextModel").then(function loaded(result) {
+      if (!Number.isInteger(result.win) || result.win < 1) throw new Error("Missing text window size");
+      textModelWindow = result.win;
+      textModelState = "ready";
+      debugLog("text model loaded", { models: result.models, simd: result.simd });
+      if (captionTokens.length) scheduleTextModelQueue();
+    }).catch(function loadFailed(error) {
+      if (navigation === navigationGeneration) return textModelFailed(error);
+      textModelState = "idle";
+      if (captionTokens.length) ensureTextModel();
     });
   }
 
   function preparedTextTrack() {
-    if (textModelPrepared) return textModelPrepared;
-    var api = textModelApi();
-    if (!api || !captionTimeline.length) return null;
-    var prepared = api.prepareTrack(captionTimeline.map(function textOf(event) { return event.text; }));
-    if (prepared.blankOffsets.length !== captionTokens.length) return null;
-    textModelPrepared = prepared;
-    return prepared;
+    if (!textModelPrepared && captionTimeline.length) {
+      textModelPrepared = textModelApi().prepareTrack(captionTimeline.map(function textOf(event) { return event.text; }));
+    }
+    return textModelPrepared && textModelPrepared.blankOffsets.length === captionTokens.length ? textModelPrepared : null;
   }
 
   function scoreTokenWithTextModel(token) {
     var api = textModelApi();
-    if (!api || !textModelInstance) return null;
-    var prepared = preparedTextTrack();
-    var scored = prepared ? api.scoreAt(textModelInstance, prepared, token.tokenIndex) : null;
-    if (!scored) {
+    var slices = api.slicesAt(textModelWindow, preparedTextTrack(), token.tokenIndex);
+    if (!slices) {
       var ctx = api.prepareTrack(token.rawContext || token.context || "");
-      scored = ctx.blankOffsets.length ? api.scoreAt(textModelInstance, ctx, 0) : null;
+      slices = api.slicesAt(textModelWindow, ctx, 0);
     }
-    return scored ? { word: scored.word, p: scored.p, probs: scored.probs } : null;
+    return slices ? bgMessage("scoreText", slices) : { word: "", p: 0 };
   }
 
   function applyTextModelDecision(token, score) {
@@ -802,7 +781,8 @@
     for (var i = 0; i < captionTokens.length; i += 1) {
       var token = captionTokens[i];
       if (!tokenIsCurrent(token) || textModelScores.has(token.cacheKey)) continue;
-      if (token.timeSeconds >= playhead - 1) {
+      // A seek can land late in a long cue while its blank is still on screen.
+      if (token.timeSeconds >= playhead - SLOT_GRACE_SECONDS || token.cueEnd > playhead) {
         if (!bestUpcoming || token.timeSeconds < bestUpcoming.timeSeconds) bestUpcoming = token;
       } else if (!bestEarlier || token.timeSeconds < bestEarlier.timeSeconds) {
         bestEarlier = token;
@@ -814,19 +794,34 @@
   function scheduleTextModelQueue() {
     if (textModelQueueScheduled || !canUseTextModel() || textModelState !== "ready") return;
     textModelQueueScheduled = true;
-    root.setTimeout(processTextModelQueue, 0);
+    processTextModelQueue();
   }
 
-  function processTextModelQueue() {
-    textModelQueueScheduled = false;
-    if (!canUseTextModel() || textModelState !== "ready" || !captionTokens.length) return;
-    var token = nextUnscoredTextToken();
-    if (!token) return;
-    var score = scoreTokenWithTextModel(token);
-    score = score || { word: "", p: 0 };
-    textModelScores.set(token.cacheKey, score);
-    applyTextModelDecision(token, score);
-    if (nextUnscoredTextToken()) scheduleTextModelQueue();
+  // At most one outstanding score per tab. Recheck the playhead after each
+  // round trip so seeks do not wait for a backlog of obsolete windows.
+  async function processTextModelQueue() {
+    try {
+      while (canUseTextModel() && textModelState === "ready") {
+        var token = nextUnscoredTextToken();
+        if (!token) break;
+        var track = captionTokens;
+        var generation = captionGeneration;
+        var seek = seekGeneration;
+        try {
+          var score = await scoreTokenWithTextModel(token);
+          if (!Number.isFinite(score.p)) throw new Error("Invalid text score");
+        } catch (error) {
+          if (track !== captionTokens || generation !== captionGeneration || seek !== seekGeneration) continue;
+          textModelFailed(error);
+          break;
+        }
+        if (track !== captionTokens || generation !== captionGeneration || seek !== seekGeneration) continue;
+        textModelScores.set(token.cacheKey, score);
+        applyTextModelDecision(token, score);
+      }
+    } finally {
+      textModelQueueScheduled = false;
+    }
   }
 
   // "Rules first" leaves high-confidence text fills to the text model (or unambiguous
@@ -1168,11 +1163,15 @@
     tokenMetadataKnown = true;
     trackId = trackId || "";
     trackChanged = captionTrackId !== trackId;
+    var timeline = data.timeline || [];
+    var cueEnds = new Map();
+    timeline.forEach(function noteEnd(event) {
+      if (event.tokenCount) cueEnds.set(event.eventIndex, event.endTime);
+    });
     captionTokens = (data.tokens || []).map(function copyCaptionToken(token) {
-      return Object.assign({}, token, { cacheKey: tokenCacheKey(token) });
+      return Object.assign({}, token, { cacheKey: tokenCacheKey(token), cueEnd: cueEnds.get(token.eventIndex) });
     });
 
-    var timeline = data.timeline || [];
     var contextChanged = textModelApi() && (timeline.length !== captionTimeline.length || timeline.some(function changed(event, index) {
       return event.text !== captionTimeline[index].text;
     }));

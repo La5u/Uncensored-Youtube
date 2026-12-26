@@ -28,7 +28,9 @@ const contentScripts = injectedScripts.slice(1).concat([
   "src/audio-capture.js",
   "src/content.js"
 ]);
-const webAccessible = injectedScripts.concat(["src/models/text-model.bin"]);
+const webAccessible = injectedScripts;
+assert.deepStrictEqual(firefoxManifest.background.scripts, ["src/inference-host.js", "src/background.js"]);
+assert.match(read("src/offscreen.html"), /inference-host\.js[\s\S]+offscreen\.js/);
 
 assert.ok(chromiumManifest.permissions.includes("offscreen"));
 assert.strictEqual(chromiumManifest.message_serialization, "structured_clone");

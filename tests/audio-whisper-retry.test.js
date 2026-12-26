@@ -48,9 +48,16 @@ function makeHarness(responses, browser = false) {
       formatWordCase(word) { return word; }
     }
   };
+  let scoreText;
+  function textWorker(score) {
+    context.UncensoredTextModel = require("../src/text-model");
+    scoreText = score;
+  }
   context.chrome = { runtime: {
     sendMessage(message, callback) {
       messages.push(message);
+      if (message.type === "loadTextModel") return callback({ ok: true, win: 12, models: 2 });
+      if (message.type === "scoreText") return scoreText(message.data, callback);
       if (message.type === "recordSpeed") { callback({ ok: true }); return; }
       if (message.type === "preload") {
         callback({ ok: true, ready: true, acousticHead: "loaded" });
@@ -120,7 +127,7 @@ function makeHarness(responses, browser = false) {
     if (captionMutation) captionMutation([{ target: { nodeType: 1, closest: () => true } }]);
     return segments[0].textContent;
   }
-  return { context, messages, posted, listeners, advance, start, token, addAudio, video, segments,
+  return { context, messages, posted, listeners, advance, start, token, addAudio, video, segments, textWorker,
     renderCaption, audio: context.UncensoredAudioInference };
 }
 
@@ -443,15 +450,117 @@ test("A rendered marker spanning elements is replaced once, preserving its neigh
   }
 });
 
+test("Only a current text reply may publish, even if a slot is reused", async () => {
+  for (const change of ["seek", "mode", "track", "context", "navigation"]) {
+    const h = makeHarness([]);
+    const replies = [];
+    h.textWorker((data, done) => replies.push(done));
+    const mode = { rulesEnabled: true, whisperEnabled: false };
+    const raw = "say [__] now";
+    const data = (suffix) => ({
+      tokens: [h.token(0)], timeline: [timedCue(raw, 0, 3), timedCue(suffix, 3, 5, 1)]
+    });
+    h.audio.setOptions(mode, data("first"), "a");
+    await h.advance(0);
+    assert.strictEqual(replies.length, 1);
+    if (change === "seek") h.listeners.seeking();
+    if (change === "mode") {
+      h.audio.setOptions({ rulesEnabled: false, whisperEnabled: false });
+      h.audio.setOptions(mode);
+    }
+    if (change === "navigation") h.context.location.href = "https://www.youtube.com/watch?v=video-b";
+    if (change === "track" || change === "context" || change === "navigation") {
+      h.audio.rememberTimedTextData(data("next"), change === "track" ? "b" : "a");
+    }
+    assert.strictEqual(replies.length, 1, "one request at a time");
+    replies.shift()(change === "context" ? { error: "stale failure" } : { word: "shit", p: 0.97 });
+    await h.advance(0);
+    assert.strictEqual(h.posted.length, 0, change);
+    assert.strictEqual(replies.length, 1, change);
+    replies.shift()({ word: "fuck", p: 0.97 });
+    await h.advance(0);
+    assert.deepStrictEqual(h.posted.map(m => JSON.parse(m.uncensoredWhisperResolution).word), ["fuck"], change);
+  }
+});
+
+test("A playhead late in a long cue prioritizes its visible text over future slots", async () => {
+  const h = makeHarness([]);
+  const order = [];
+  h.textWorker((data, done) => {
+    order.push(data.left.at(-1));
+    done({ word: "fuck", p: 0.99 });
+  });
+  const timeline = [timedCue("past [__]", 0, 3), timedCue("active [__]", 5, 14, 1), timedCue("next [__]", 15, 20, 2)]
+    .map((cue, eventIndex) => ({ ...cue, eventIndex, tokenCount: 1 }));
+  const tokens = [1, 6, 16].map((time, i) => h.token(i, i, time));
+  h.video.currentTime = 12;
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false }, { tokens, timeline }, "a");
+  await h.advance(0);
+  assert.deepStrictEqual(order, ["active", "next", "past"]);
+});
+
+test("A stale worker load failure does not disable text for the next video", async () => {
+  const h = makeHarness([]);
+  h.textWorker((data, done) => done({ word: "shit", p: 0.97 }));
+  const runtime = h.context.chrome.runtime;
+  const send = runtime.sendMessage;
+  let failLoad;
+  runtime.sendMessage = (message, callback) => {
+    if (message.type === "loadTextModel") failLoad = callback;
+    else send(message, callback);
+  };
+  const data = { tokens: [h.token(0)], timeline: [] };
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false }, data, "a");
+  h.context.location.href = "https://www.youtube.com/watch?v=video-b";
+  h.audio.rememberTimedTextData(data, "b");
+  runtime.sendMessage = send;
+  failLoad({ error: "previous host disappeared" });
+  await h.advance(0);
+  assert.deepStrictEqual(h.posted.map(m => JSON.parse(m.uncensoredWhisperResolution).videoId), ["video-b"]);
+});
+
+test("Text windows are bounded and prioritize the playhead after a seek", async () => {
+  const h = makeHarness([]);
+  const requests = [];
+  h.textWorker((data, done) => requests.push({ data, done }));
+  const tokens = [1, 21, 41].map((time, i) => h.token(i, i, time));
+  const timeline = tokens.map(({ timeSeconds: t }, i) =>
+    timedCue("prefix ".repeat(20) + i + " [__] " + "suffix ".repeat(20), t - 1, t + 2, i));
+  h.video.currentTime = 20;
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false }, { tokens, timeline }, "a");
+  await h.advance(0);
+  assert.strictEqual(requests[0].data.left.at(-1), "1");
+  h.video.currentTime = 40;
+  h.listeners.seeking();
+  for (const index of [1, 2, 0, 1]) {
+    assert.strictEqual(requests.length, 1);
+    const { data: { left, right }, done } = requests.shift();
+    assert.strictEqual(left.at(-1), String(index));
+    assert.strictEqual(left.length, 12);
+    assert.strictEqual(right.length, 12);
+    done({ word: "fuck", p: 0.97 });
+    await h.advance(0);
+  }
+  assert.strictEqual(requests.length, 0);
+});
+
+test("Scoring failure unblocks every pending Whisper slot and uses deterministic fallback", async () => {
+  const h = makeHarness([]);
+  h.textWorker((data, done) => done({ error: "worker lost" }));
+  const tokens = [{ ...h.token(0), deterministicWord: "fuck" }, h.token(1), h.token(2)];
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: true }, { tokens, timeline: [] }, "a");
+  await h.advance(0);
+  assert.strictEqual(h.messages.filter(m => m.type === "scoreText").length, 1);
+  assert.ok(h.messages.some(m => m.type === "preload"));
+  assert.deepStrictEqual(Array.from(h.audio.pendingTokenValues(), t => [t.tokenIndex, t.textModelPending]),
+    [[1, false], [2, false]]);
+  assert.strictEqual(JSON.parse(h.posted[0].uncensoredWhisperResolution).word, "fuck");
+});
+
 test("Provisional text-model fill is replaced on the same DOM node by Whisper", async () => {
   let reply;
   const h = makeHarness([(callback) => { reply = callback; }]);
-  const textModel = require("../src/text-model");
-  h.context.UncensoredTextModel = Object.assign({}, textModel, {
-    defaultModel: { models: [{}] },
-    prepareTrack: () => ({ stream: ["piece", "of", "[__]", "now"], blankOffsets: [2] }),
-    scoreAt: () => ({ tokenIndex: 0, word: "shit", p: 0.90, probs: new Float32Array(65) })
-  });
+  h.textWorker((data, done) => done({ word: "shit", p: 0.90, probs: new Float32Array(65) }));
   const raw = "piece of [__] now";
   const segment = { textContent: raw };
   h.segments.push(segment);
@@ -477,7 +586,10 @@ test("Same-track edit to a later cue invalidates shipped text-model score and re
   ]);
   const textModel = require("../src/text-model");
   const model = textModel.parse(fs.readFileSync(require.resolve("../src/models/text-model.bin")));
-  h.context.UncensoredTextModel = Object.assign({}, textModel, { defaultModel: model });
+  h.textWorker(({ left, right }, done) => {
+    const probs = textModel.scoreSlices(model, left, right);
+    done({ ...textModel.top(model, probs), probs });
+  });
   const raw = "I was [__]";
   const segment = { textContent: raw };
   h.segments.push(segment);
@@ -501,14 +613,9 @@ test("Same-track edit to a later cue invalidates shipped text-model score and re
     (callback) => { reply = callback; },
     (callback) => callback({ decision: { decisions: [{ word: "fucking", evidence: "candidate-score", head: { word: "fucking", p: 0.96 } }] } })
   ]);
-  h2.context.UncensoredTextModel = Object.assign({}, textModel, {
-    defaultModel: { models: [{}] },
-    prepareTrack: (events) => ({ stream: events.join(" ").split(/\s+/), blankOffsets: [2] }),
-    scoreAt: (_m, prepared) => {
-      const later = prepared.stream.at(-1);
-      return { tokenIndex: 0, word: later === "up" ? "fucked" : "fucking", p: 0.80, probs: new Float32Array(65) };
-    }
-  });
+  h2.textWorker(({ right }, done) => done({
+    word: right.at(-1) === "up" ? "fucked" : "fucking", p: 0.80, probs: new Float32Array(65)
+  }));
   const seg2 = { textContent: raw };
   h2.segments.push(seg2);
   h2.audio.setOptions({ rulesEnabled: true, whisperEnabled: true, whisperFirst: false });
@@ -532,12 +639,7 @@ test("Rules-only to Whisper-only mode switch clears text-model fill and runs Whi
   const h = makeHarness([(callback) => callback({ decision: { decisions: [
     { word: "shit", evidence: "candidate-score", head: { word: "shit", p: 0.97 } }
   ] } })]);
-  const textModel = require("../src/text-model");
-  h.context.UncensoredTextModel = Object.assign({}, textModel, {
-    defaultModel: { models: [{}] },
-    prepareTrack: () => ({ stream: ["what", "the", "[__]"], blankOffsets: [2] }),
-    scoreAt: () => ({ tokenIndex: 0, word: "fuck", p: 0.96, probs: new Float32Array(65) })
-  });
+  h.textWorker((data, done) => done({ word: "fuck", p: 0.96, probs: new Float32Array(65) }));
   const raw = "what the [__]";
   const segment = { textContent: raw };
   h.segments.push(segment);

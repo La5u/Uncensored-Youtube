@@ -40,6 +40,7 @@
   },
   "background": {
     "scripts": [
+      "src/inference-host.js",
       "src/background.js"
     ]
   },
@@ -74,8 +75,7 @@
         "src/rule-data/grammar.js",
         "src/rules-data.js",
         "src/rules.js",
-        "src/timedtext.js",
-        "src/models/text-model.bin"
+        "src/timedtext.js"
       ],
       "matches": [
         "https://www.youtube.com/*"

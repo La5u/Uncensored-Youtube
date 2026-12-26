@@ -12,12 +12,15 @@ Do not copy metrics or session status here. Evidence gates live in [`RULES.md`](
 ```sh
 node tests/build-packaging.test.js
 node tests/audio-whisper-retry.test.js
+node tests/inference-host.test.js
+node tests/text-model.test.js
 node tests/whisper-local.test.js
 node tests/whisper-init.test.js
 ```
 
-These use tiny fixtures and mocked inference; they do not replace `npm run test:release` and
-browser checks before shipping.
+The text worker test compares the shipped model against the JavaScript reference
+with and without SIMD. The host tests simulate browser messages and worker failures.
+Run `npm run test:release` and browser checks before shipping.
 
 Whisper contract: `transcribeDetailed` resolves a decision with a string `word` (empty is a
 valid abstention); model/initialization exceptions reject, and worker/host failures arrive as
