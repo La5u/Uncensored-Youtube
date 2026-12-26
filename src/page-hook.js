@@ -381,7 +381,8 @@
 
     audioReplacements.forEach(function collectReplacement(replacement, key) {
       if (key.indexOf(keyPrefix) === 0 && (!/^acoustic-(head|fusion)$/.test(replacement.evidence) || settings.acousticHead) &&
-        (replacement.source === "media" ? settings.whisperEnabled : settings.rulesEnabled)) {
+        (replacement.source === "media" ? settings.whisperEnabled :
+          settings.rulesEnabled && !(settings.whisperEnabled && settings.whisperFirst))) {
         replacements.push(replacement);
       }
     });
@@ -428,8 +429,10 @@
 
         notifyTimedText(this.responseText, url, videoId);
         var api = globalThis.UncensoredTimedText;
-        var deferToTextModel = settings.textModel && settings.rulesEnabled && !settings.whisperFirst;
-        var useDeterministic = settings.rulesEnabled && !deferToTextModel;
+        // A word in the response is permanent, even for a cue hours from now.
+        // Leave Whisper-first blanks for the content script to resolve at display.
+        var useDeterministic = settings.rulesEnabled && !settings.textModel &&
+          !(settings.whisperEnabled && settings.whisperFirst);
         var patchedBody = !api
           ? this.responseText
           : api.patchTimedTextBodyWithOverrides(

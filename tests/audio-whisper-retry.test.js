@@ -320,6 +320,8 @@ test("2. Repeated nonoverlapping cues resolve the active blank while overlapping
   const h = makeHarness([(callback) => callback({ decision: { decisions: [
     { word: "shit", evidence: "candidate-score" }
   ] } })]);
+  const frames = [];
+  h.context.requestAnimationFrame = cb => frames.push(cb);
   const raw = "what the [__]";
   const segment = { textContent: raw };
   h.segments.push(segment);
@@ -332,6 +334,7 @@ test("2. Repeated nonoverlapping cues resolve the active blank while overlapping
   }, "track-a", "video-a");
   await h.advance(0);
   assert.strictEqual(JSON.parse(h.posted.at(-1).uncensoredWhisperResolution).word, "shit");
+  frames.splice(0).forEach(cb => cb());
   assert.strictEqual(segment.textContent, "what the shit");
 
   const overlap = makeHarness([(callback) => callback({ decision: { decisions: [
@@ -348,6 +351,63 @@ test("2. Repeated nonoverlapping cues resolve the active blank while overlapping
   }, "track-a", "video-a");
   await overlap.advance(0);
   assert.strictEqual(overlapSegment.textContent, raw);
+});
+
+test("Whisper first keeps only painted rules stable and still fills sibling slots", async () => {
+  for (const timing of ["early", "before frame", "hidden", "late"]) {
+    let reply;
+    const h = makeHarness([callback => { reply = callback; }]);
+    const raw = "say [__] and [__] now";
+    const cue = {
+      tokens: [{ ...h.token(0), deterministicWord: "fuck" }, { ...h.token(1, 0), eventTokenIndex: 1 }],
+      timeline: [timedCue(raw, 0, 3)], captionRevision: 1
+    };
+    h.audio.setOptions({ whisperFirst: true });
+    h.addAudio();
+    h.audio.rememberTimedTextData(cue, "track-a");
+    await h.advance(0);
+    const frames = [];
+    if (timing === "before frame") h.context.requestAnimationFrame = cb => frames.push(cb);
+    if (timing === "hidden") h.context.document.hidden = true;
+    if (timing !== "early") assert.strictEqual(h.renderCaption(raw), "say fuck and [__] now");
+    h.context.document.hidden = false;
+    reply({ decision: { decisions: [
+      { word: "shit", evidence: "candidate-score" }, { word: "fuck", evidence: "candidate-score" }
+    ] } });
+    await h.advance(0);
+    frames.splice(0).forEach(cb => cb());
+    h.context.requestAnimationFrame = cb => cb();
+    const shown = timing === "late" ? "say fuck and fuck now" : "say shit and fuck now";
+    if (timing !== "early") assert.strictEqual(h.segments[0].textContent, shown, timing);
+    assert.strictEqual(h.renderCaption(raw), shown, timing + " on a rebuilt row");
+    h.listeners.seeking();
+    assert.strictEqual(h.segments[0].textContent, "say shit and fuck now", "seeking uses the audio cache");
+    assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, 1);
+  }
+});
+
+test("Whisper first releases painted rule words on a new revision, track or mode", async () => {
+  for (const change of ["track", "revision", "mode"]) {
+    let reply;
+    const h = makeHarness([callback => { reply = callback; }]);
+    const raw = "say [__] now";
+    const cue = { tokens: [{ ...h.token(0), deterministicWord: "shit" }],
+      timeline: [timedCue(raw, 0, 3)], captionRevision: 1 };
+    h.audio.setOptions({ whisperFirst: true });
+    h.addAudio();
+    h.audio.rememberTimedTextData(cue, "track-a");
+    await h.advance(0);
+    assert.strictEqual(h.renderCaption(raw), "say shit now");
+    reply({ decision: { decisions: [{ word: "fuck", evidence: "candidate-score" }] } });
+    await h.advance(0);
+    assert.strictEqual(h.renderCaption(raw), "say shit now");
+    if (change === "mode") h.audio.setOptions({ rulesEnabled: false });
+    if (change === "revision") h.audio.rememberTimedTextData({ ...cue, captionRevision: 2 }, "track-a");
+    if (change === "track") h.audio.rememberTimedTextData({
+      ...cue, tokens: [{ ...h.token(0), deterministicWord: "fuck" }]
+    }, "track-b");
+    assert.strictEqual(h.renderCaption(raw), "say fuck now", change);
+  }
 });
 
 test("Standalone [ __ ] cue resolves using active cue time", async () => {

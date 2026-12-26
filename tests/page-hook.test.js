@@ -216,10 +216,12 @@ function publishCaptionWord(word, source, evidence, caption = timedTextDetails.a
   });
 }
 
-setCaptionMode(true, true, true, false);
 const question = "what the [__]?";
+setCaptionMode(true, false, false);
+assert.strictEqual(reloadCaption("punctuation", question), "what the fuck?");
+setCaptionMode(true, true, true, false);
 const questionRuleFill = reloadCaption("retry", question);
-assert.match(questionRuleFill, /^what the fuck\?/);
+assert.strictEqual(questionRuleFill, question, "Whisper first keeps the original marker until display");
 publishCaptionWord("shit", "media", "candidate-score");
 assert.strictEqual(reloadCaption("retry", question), "what the shit?");
 setCaptionMode(true, true, true);
@@ -228,7 +230,7 @@ assert.strictEqual(reloadCaption("retry", question), questionRuleFill,
   "a punctuated rule fallback retires the superseded decoder word");
 
 const unambiguous = "what the [__]";
-assert.strictEqual(reloadCaption("mode-cycle", unambiguous), "what the fuck");
+assert.strictEqual(reloadCaption("mode-cycle", unambiguous), unambiguous);
 publishCaptionWord("shit", "media", "candidate-score");
 assert.strictEqual(reloadCaption("mode-cycle", unambiguous), "what the shit");
 setCaptionMode(true, false, false);
@@ -240,7 +242,8 @@ setCaptionMode(true, true, true);
 assert.strictEqual(reloadCaption("mode-cycle", unambiguous), "what the shit");
 
 // When the content script has the text model active, Rules-only and Rules-first defer
-// initial deterministic patching to verified text-model resolutions while Whisper-first keeps it.
+// initial deterministic patching to verified text-model resolutions. Whisper-first
+// also leaves future slots open, whether or not a text model is available.
 function setCaptionModeWithTextModel(rulesEnabled, whisperEnabled, whisperFirst) {
   context.dispatchEvent(new context.CustomEvent("uncensored-settings", {
     detail: JSON.stringify({ rulesEnabled, whisperEnabled, whisperFirst, textModel: true, videoId: "test" })
@@ -261,8 +264,9 @@ setCaptionModeWithTextModel(false, true, false);
 assert.strictEqual(reloadCaption("tm-defer-rules", unambiguous), unambiguous,
   "leaving Rules-first drops text-assisted acoustic-fusion override");
 setCaptionModeWithTextModel(true, true, true);
-assert.strictEqual(reloadCaption("tm-defer-wf", unambiguous), "what the fuck");
+assert.strictEqual(reloadCaption("tm-defer-wf", unambiguous), unambiguous);
 publishCaptionWord("fuck", "deterministic", "rule");
+assert.strictEqual(reloadCaption("tm-defer-wf", unambiguous), unambiguous, "do not precommit a cached rule");
 setCaptionModeWithTextModel(true, false, false);
 assert.strictEqual(reloadCaption("tm-defer-wf", unambiguous), unambiguous,
   "switching from Whisper-first to Rules-only drops deterministic override when Rules-only abstains");

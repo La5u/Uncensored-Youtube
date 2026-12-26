@@ -26,6 +26,7 @@
   var CENSORED_TOKEN_GLOBAL_REGEX = new RegExp(rules.CENSORED_TOKEN_REGEX.source, "gu");
   var pendingTokens = new Map();
   var resolvedTokens = new Map();
+  var displayedRules = new Map(); // Only Whisper-first words that reached a visible frame.
   var audioDecisions = new Map(); // Completed inference, including abstentions.
   var failedTokens = new Set();
   var captionObserver = null;
@@ -121,6 +122,7 @@
     navigationGeneration += 1;
     tokenMetadataKnown = false;
     earlyAudio = [];
+    displayedRules.clear();
     pendingTokens.clear();
     resolvedTokens.clear();
     audioDecisions.clear();
@@ -564,7 +566,10 @@
   }
 
   function resolutionForTokenIndex(tokenIndex) {
-    var token = captionTokens.find(function currentToken(candidate) {
+    var shown = displayedRules.get(tokenIndex);
+    if (shown) return shown;
+    var token = captionTokens[tokenIndex];
+    if (!token || token.tokenIndex !== tokenIndex) token = captionTokens.find(function currentToken(candidate) {
       return candidate.tokenIndex === tokenIndex;
     });
 
@@ -1198,7 +1203,8 @@
         });
       }
     }
-    if (contextChanged || data.captionRevision !== captionRevision) {
+    if (trackChanged || contextChanged || data.captionRevision !== captionRevision) {
+      displayedRules.clear();
       captionRevision = data.captionRevision;
       resolvedTokens.clear(); // Republish still-valid resolutions to the page for this body.
       lastPatchedCaptionText = "";
@@ -1334,15 +1340,23 @@
     return candidates.size === 1 ? candidates.values().next().value : null;
   }
 
-  function applyResolvedVisibleTimeline() {
+  function applyResolvedVisibleTimeline(visibleFrame) {
     var segments = captionSegments();
     if (!options.rulesEnabled && !options.whisperEnabled) return false;
     var snapshot = captionSnapshot(segments, true);
     var mapping = visibleTokenMapping(snapshot.text);
     var parts = snapshot.entries.map(function original(entry) { return entry.text; });
     var rendered = mapping ? root.UncensoredTimedText.replaceSegmentTokens(parts, function wordAt(ordinal) {
-      var resolution = resolutionForTokenIndex(mapping[ordinal]);
-      return resolution && resolutionEnabled(resolution) ? resolution.word : undefined;
+      var index = mapping[ordinal];
+      var resolution = resolutionForTokenIndex(index);
+      if (!resolution || !resolutionEnabled(resolution)) return undefined;
+      // The audio cache can keep improving. Do not change a rule word already
+      // shown in this playback, even when YouTube rebuilds the rolling rows.
+      if (visibleFrame && !root.document.hidden && options.whisperFirst && options.whisperEnabled &&
+          (resolution.source === "deterministic" || resolution.source === "context") && !displayedRules.has(index)) {
+        displayedRules.set(index, Object.assign({}, resolution));
+      }
+      return resolution.word;
     }) : parts;
     var changed = false;
     snapshot.entries.forEach(function render(entry, index) {
@@ -1371,7 +1385,7 @@
         scheduleVisibleCaptionResolution();
         return;
       }
-      applyResolvedVisibleTimeline();
+      applyResolvedVisibleTimeline(true);
     }
 
     root.requestAnimationFrame(resolveVisibleSoon);
@@ -1420,7 +1434,9 @@
       }
       // Patch a freshly rendered cue before it paints; throttled frames (hidden or background
       // windows) would otherwise show [__] for up to a second. Our own write is skipped above.
-      if (!applyResolvedVisibleTimeline()) scheduleVisibleCaptionResolution();
+      // In Whisper first, check again at the frame boundary before pinning a
+      // provisional rule. Audio may finish between this mutation and paint.
+      if (!applyResolvedVisibleTimeline() || options.whisperFirst) scheduleVisibleCaptionResolution();
     });
     captionObserver.observe(target, {
       childList: true,
@@ -1457,7 +1473,7 @@
   function captionSeekStarted() {
     seekGeneration += 1;
     lastPatchedCaptionText = "";
-    renderedCaptions = new WeakMap();
+    displayedRules.clear();
     scheduleVisibleCaptionResolution();
     scheduleWhisperQueue();
   }
@@ -1489,6 +1505,7 @@
       var changed = previousRulesEnabled !== options.rulesEnabled || previousWhisperEnabled !== options.whisperEnabled ||
         previousWhisperFirst !== options.whisperFirst || previousAcousticHead !== options.acousticHead;
       if (changed) {
+        displayedRules.clear();
         captionGeneration += 1;
         pendingTokens.clear();
         failedTokens.clear();
