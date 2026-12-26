@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { isDeepStrictEqual, promisify } = require('util');
 const { spawn, execFileSync } = require('child_process');
 const root = path.join(__dirname, '..');
 const aliases = { 'rules-only': 'rules', 'whisper-only': 'whisper', hybrid: 'whisper-first', 'both-off': 'off' };
@@ -102,6 +103,10 @@ function validate(events, config) {
   return { passed: true, samples: samples.length, captions: captions.length,
     resolvedWords: leads.length, late: leads.filter(lead => lead < 0).length, minLead: leads.length ? Math.min(...leads) : null };
 }
+function smokeFailure(errors) {
+  // The CLI prints only .message, so include each failure there as well as in .errors.
+  return errors.length > 1 ? new AggregateError(errors, errors.map(error => error.message).join('\nCleanup failed: ')) : errors[0];
+}
 async function acquireLock() {
   fs.mkdirSync(path.join(root, 'tmp'), { recursive: true });
   const lock = spawn('flock', ['-n', path.join(root, 'tmp/browser-smoke.lock'), 'sh', '-c', 'echo locked; cat >/dev/null'], { detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -115,7 +120,10 @@ async function acquireLock() {
       lock.stdout.once('data', () => done());
     });
     return lock;
-  } catch (error) { await stopOwned(lock); throw error; }
+  } catch (error) {
+    try { await stopOwned(lock); } catch (cleanupError) { throw smokeFailure([error, cleanupError]); }
+    throw error;
+  }
 }
 async function releaseLock(lock) {
   if (!lock?.pid) return;
@@ -151,7 +159,8 @@ async function run(args = process.argv.slice(2)) {
   const token = crypto.randomBytes(24).toString('hex'), events = [];
   const profile = path.join(artifacts, 'profile'), extension = path.join(artifacts, 'extension');
   let server, child, lock, sink, log;
-  let result, interrupted;
+  let result, interrupted, testError;
+  const cleanupErrors = [];
   const interrupt = () => { interrupted = true; };
   process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt);
   try {
@@ -177,10 +186,13 @@ async function run(args = process.argv.slice(2)) {
     const hashes = runtimeHashes(path.join(extension, 'src'));
     if (JSON.stringify(hashes) !== JSON.stringify(runtimeHashes(path.join(root, 'src'))))
       throw Error('Firefox build is stale; rebuild before testing');
-    fs.writeFileSync(path.join(artifacts, 'runtime-hashes.json'), JSON.stringify(hashes, null, 2));
-    fs.mkdirSync(profile);
     const manifestPath = path.join(extension, 'manifest.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath));
+    const trackedManifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.firefox.json')));
+    if (!isDeepStrictEqual(manifest, trackedManifest))
+      throw Error('Firefox manifest is stale; rebuild before testing');
+    fs.writeFileSync(path.join(artifacts, 'runtime-hashes.json'), JSON.stringify(hashes, null, 2));
+    fs.mkdirSync(profile);
     manifest.permissions = [...new Set([...manifest.permissions, 'tabs', 'webRequest'])];
     manifest.host_permissions = [...new Set([...(manifest.host_permissions || []), 'https://www.youtube.com/*', 'https://*.googlevideo.com/*', 'http://127.0.0.1/*'])];
     manifest.background.scripts.push('firefox-smoke-background.js');
@@ -223,38 +235,44 @@ async function run(args = process.argv.slice(2)) {
       await delay(500);
     }
     if (!result) throw Error(`Firefox timed out: ${lastError?.message}`);
-    return result;
   } catch (error) {
+    testError = error;
     const network = events.filter(event => event.type === 'network').slice(-20);
     const blocker = network.find(event => event.error || event.status >= 400);
     result = { passed: false, error: error.message, lastSample: events.findLast(event => event.type === 'sample'), network,
-      captionFetchBlocker: blocker || null }; throw error;
+      captionFetchBlocker: blocker || null };
   } finally {
-    let cleanupError;
-    try { await stopOwned(child); } catch (error) { cleanupError = error; }
+    try { await stopOwned(child); } catch (error) { cleanupErrors.push(error); }
+    try { if (log) await promisify(log.end).call(log); } catch (error) { cleanupErrors.push(error); }
     try {
-      if (log) await new Promise(resolve => log.end(resolve));
       if (server) {
         server.closeAllConnections();
-        await new Promise(resolve => server.close(resolve));
+        await promisify(server.close).call(server);
       }
-    } catch (error) { cleanupError ||= error; }
+    } catch (error) { cleanupErrors.push(error); }
     if (sink && /^\d+$/.test(sink)) {
-      try { execFileSync('pactl', ['unload-module', sink]); } catch (error) { cleanupError = error; }
+      try { execFileSync('pactl', ['unload-module', sink]); } catch (error) { cleanupErrors.push(error); }
     }
     for (const dir of [profile, extension]) {
-      try { fs.rmSync(dir, { recursive: true, force: true }); } catch (error) { cleanupError ||= error; }
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch (error) { cleanupErrors.push(error); }
     }
-    try { await releaseLock(lock); } catch (error) { cleanupError ||= error; }
+    try { await releaseLock(lock); } catch (error) { cleanupErrors.push(error); }
     process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt);
-    if (cleanupError) result = { passed: false, error: cleanupError.message };
-    fs.writeFileSync(path.join(artifacts, 'summary.json'), JSON.stringify({ config, ...result }, null, 2));
-    console.log(result?.passed
-      ? `Firefox PASS: ${result.resolvedWords} audio decisions, ${result.late} late, minimum lead ${result.minLead ?? 'n/a'}s.`
-      : `Firefox FAIL: ${result?.error || 'No result'}`);
-    console.log(`Firefox artifacts: ${artifacts}`);
-    if (cleanupError) throw cleanupError;
   }
+  if (cleanupErrors.length) {
+    const message = cleanupErrors.map(error => error.message).join('; ');
+    if (testError) result.cleanupError = message;
+    else result = { ...result, passed: false, error: message };
+  }
+  try { fs.writeFileSync(path.join(artifacts, 'summary.json'), JSON.stringify({ config, ...result }, null, 2)); }
+  catch (error) { cleanupErrors.push(error); }
+  const failure = smokeFailure(testError ? [testError, ...cleanupErrors] : cleanupErrors);
+  console.log(failure
+    ? `Firefox FAIL: ${failure.message}`
+    : `Firefox PASS: ${result.resolvedWords} audio decisions, ${result.late} late, minimum lead ${result.minLead ?? 'n/a'}s.`);
+  console.log(`Firefox artifacts: ${artifacts}`);
+  if (failure) throw failure;
+  return result;
 }
 module.exports = { run, validate, options, visibleSlotMatch, stopOwned, acquireLock, releaseLock, runtimeHashes };
 if (require.main === module) run().catch(error => { console.error(error.message); process.exitCode = 1; });

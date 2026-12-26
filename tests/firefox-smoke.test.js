@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs'), os = require('os'), path = require('path');
 const { options, validate, visibleSlotMatch, stopOwned, acquireLock, releaseLock, runtimeHashes } = require('../tools/firefox-smoke');
 const { spawn, spawnSync } = require('child_process');
 const config = { videoId: 'target', mode: 'whisper', until: 12, expected: ['shit'], seek: [5, 6] };
@@ -24,7 +25,6 @@ test('CLI safety guards reject before launching browsers', () => {
   }
 });
 test('runtime pin detects changed packaged code', () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uncensored-hashes-'));
   try {
     fs.writeFileSync(path.join(dir, 'runtime.js'), 'original');
@@ -37,6 +37,104 @@ test('runtime pin detects changed packaged code', () => {
     fs.writeFileSync(path.join(dir, 'head.bin'), 'changed');
     assert.notDeepEqual(runtimeHashes(dir), original);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+function stagedSmoke(t, { closeError, removalError, summaryError } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'firefox-smoke-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const tools = path.join(root, 'tools'), dist = path.join(root, 'dist/firefox');
+  const artifacts = path.join(root, 'tmp/run');
+  const manifest = { version: '1.6.5', permissions: [], background: { scripts: ['host.js', 'worker.js'] },
+    content_scripts: [], web_accessible_resources: [] };
+  fs.mkdirSync(tools);
+  for (const file of ['firefox-smoke-content.js', 'firefox-smoke-page.js']) fs.writeFileSync(path.join(tools, file), '');
+  for (const dir of [root, dist]) {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/worker.mjs'), 'original');
+  }
+  fs.writeFileSync(path.join(root, 'manifest.firefox.json'), JSON.stringify(manifest, null, 2));
+  fs.writeFileSync(path.join(dist, 'manifest.json'), JSON.stringify(manifest));
+
+  // Run the real staging and reporting paths without a lock, socket, audio device or browser.
+  const primary = Error('mock audio setup failed'), writes = [];
+  const mocks = {
+    fs: { ...fs,
+      writeFileSync(file, data) {
+        if (summaryError && path.basename(file) === 'summary.json') throw summaryError;
+        if (path.dirname(file) === path.join(artifacts, 'extension')) writes.push(path.basename(file));
+        fs.writeFileSync(file, data);
+      },
+      rmSync(dir, options) {
+        if (removalError && path.basename(dir) === 'extension') throw removalError;
+        fs.rmSync(dir, options);
+      }
+    },
+    http: { createServer: () => ({ listen(port, host, ready) { ready(); }, address: () => ({ port: 1 }),
+      closeAllConnections() {}, close(done) { done(closeError); } }) },
+    child_process: {
+      spawn(command) {
+        assert.equal(command, 'flock');
+        return { stdin: { on() {} }, once() {}, stdout: { once(event, ready) { ready(); } } };
+      },
+      execFileSync(command) {
+        if (command === 'ps') return '';
+        assert.equal(command, 'pactl');
+        throw primary;
+      }
+    }
+  };
+  const context = { module: {}, __dirname: tools, require: name => mocks[name] || require(name),
+    process: new (require('events').EventEmitter)(), URL, setTimeout, clearTimeout, console: { log() {} } };
+  require('vm').runInNewContext(fs.readFileSync(require.resolve('../tools/firefox-smoke'), 'utf8'), context);
+  return { dist, manifest, primary, writes, run: () => context.module.exports.run(['--initial-only', '--artifacts=' + artifacts]),
+    summary: () => JSON.parse(fs.readFileSync(path.join(artifacts, 'summary.json'))) };
+}
+for (const [name, change] of [
+  ['missing background script', manifest => manifest.background.scripts.shift()],
+  ['script order', manifest => manifest.background.scripts.reverse()],
+  ['version', manifest => { manifest.version = '1.6.4'; }],
+  ['extra field', manifest => { manifest.description = 'stale'; }]
+]) test('Firefox staging rejects stale manifest before instrumentation: ' + name, async t => {
+  const smoke = stagedSmoke(t);
+  change(smoke.manifest);
+  fs.writeFileSync(path.join(smoke.dist, 'manifest.json'), JSON.stringify(smoke.manifest));
+  await assert.rejects(smoke.run(), /stale.*manifest|manifest.*stale/i);
+  assert.deepEqual(smoke.writes, []);
+});
+test('Firefox staging still rejects stale packaged source', async t => {
+  const smoke = stagedSmoke(t);
+  fs.writeFileSync(path.join(smoke.dist, 'src/worker.mjs'), 'changed');
+  await assert.rejects(smoke.run(), /Firefox build is stale/);
+  assert.deepEqual(smoke.writes, []);
+});
+test('Firefox staging accepts equivalent JSON and rethrows the original error alone', async t => {
+  const smoke = stagedSmoke(t);
+  await assert.rejects(smoke.run(), error => error === smoke.primary);
+  assert.ok(smoke.writes.includes('manifest.json'));
+  const summary = smoke.summary();
+  assert.equal(summary.error, smoke.primary.message);
+  assert.equal(summary.cleanupError, undefined);
+});
+test('Firefox staging preserves the primary failure and every cleanup failure', async t => {
+  const closeError = Error('server close failed'), removalError = Error('extension removal failed');
+  const smoke = stagedSmoke(t, { closeError, removalError });
+  await assert.rejects(smoke.run(), error => {
+    assert.equal(error.name, 'AggregateError');
+    for (const [index, failure] of [smoke.primary, closeError, removalError].entries()) {
+      assert.equal(error.errors[index], failure);
+      assert.ok(error.message.includes(failure.message));
+    }
+    return true;
+  });
+  const summary = smoke.summary();
+  assert.equal(summary.passed, false);
+  assert.equal(summary.error, smoke.primary.message);
+  assert.deepEqual(summary.network, []);
+  for (const error of [closeError, removalError]) assert.ok(summary.cleanupError.includes(error.message));
+});
+test('Firefox staging keeps the test error when writing the summary fails', async t => {
+  const summaryError = Error('summary write failed');
+  const smoke = stagedSmoke(t, { summaryError });
+  await assert.rejects(smoke.run(), error => error.errors[0] === smoke.primary && error.errors[1] === summaryError);
 });
 test('native playback, seek and correlated visible restoration', () => assert.equal(validate(fixture(), config).passed, true));
 for (const [name, change, expected] of [
