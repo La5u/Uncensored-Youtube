@@ -39,6 +39,7 @@ function makeHarness(responses, browser = false) {
       return id;
     },
     clearTimeout(id) { timers.delete(id); },
+    UncensoredTimedText: require("../src/timedtext"),
     UncensoredRules: {
       CENSORED_TOKEN: "[__]",
       CENSORED_TOKEN_REGEX: /\[\s*__\s*\]/,
@@ -364,6 +365,22 @@ test("Standalone [ __ ] cue resolves using active cue time", async () => {
   }, "track-a", "video-a");
   await h.advance(0);
   assert.strictEqual(segment.textContent, "fuck");
+});
+
+test("A rendered marker spanning elements is replaced once, preserving its neighbors", () => {
+  for (const raw of [["say [ ", "__ ", "] then [__]"], ["say [", "_", "_", "] then [__]"]]) {
+    const h = makeHarness([]);
+    h.segments.push(...raw.map(textContent => ({ textContent, contains() { return false; } })));
+    h.audio.setOptions({ rulesEnabled: true, whisperEnabled: false });
+    h.audio.rememberTimedTextData({
+      tokens: [{ ...h.token(0), deterministicWord: "fuck" }, { ...h.token(1), deterministicWord: "shit" }],
+      timeline: [timedCue("say [ __ ] then [__]", 0, 3)]
+    }, "track-a");
+    assert.strictEqual(h.segments.map(n => n.textContent).join(""), "say fuck then shit");
+    assert.strictEqual(h.segments[1].textContent, "fuck");
+    h.audio.setOptions({ rulesEnabled: false, whisperEnabled: true });
+    assert.deepStrictEqual(h.segments.map(n => n.textContent), raw, "mode switch restores individual pieces");
+  }
 });
 
 test("Provisional text-model fill is replaced on the same DOM node by Whisper", async () => {

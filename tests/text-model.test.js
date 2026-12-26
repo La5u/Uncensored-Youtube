@@ -96,6 +96,7 @@ test("audio-capture uses text-model in Rules-only and Rules-first, and falls bac
       },
       UncensoredRules: require("../src/rules")
     };
+    ctx.UncensoredTimedText = require("../src/timedtext");
     vm.createContext(ctx);
     vm.runInContext(textModelSource, ctx);
     vm.runInContext(audioSource, ctx);
@@ -160,6 +161,7 @@ test("audio-capture uses text-model in Rules-only and Rules-first, and falls bac
       scoreAt: () => ({ tokenIndex: 0, word: "shit", p: 0.90, probs: new Float32Array(65) })
     })
   };
+  provCtx.UncensoredTimedText = require("../src/timedtext");
   vm.createContext(provCtx);
   vm.runInContext(audioSource, provCtx);
   provCtx.UncensoredAudioInference.setOptions({ videoId: "provtest", audioEnabled: true, rulesEnabled: true, whisperEnabled: true, whisperFirst: false });
@@ -203,6 +205,7 @@ test("audio-capture uses text-model in Rules-only and Rules-first, and falls bac
     },
     UncensoredRules: require("../src/rules")
   };
+  bgCtx.UncensoredTimedText = require("../src/timedtext");
   vm.createContext(bgCtx);
   vm.runInContext(textModelSource, bgCtx);
   vm.runInContext(audioSource, bgCtx);

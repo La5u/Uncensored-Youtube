@@ -161,6 +161,7 @@ global.document = {
     return selector === "#movie_player, .html5-video-player" ? player : null;
   }
 };
+global.UncensoredTimedText = require("../src/timedtext");
 global.UncensoredRules = {
   CENSORED_TOKEN: "[__]",
   CENSORED_TOKEN_REGEX: /\[__\]/,

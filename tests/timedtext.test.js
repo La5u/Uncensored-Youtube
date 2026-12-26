@@ -426,4 +426,48 @@ const analyzed = realm.UncensoredTimedText.collectTimedTextData(JSON.stringify(o
 assert.strictEqual(matcherCalls, 1);
 assert.deepStrictEqual(analyzed.tokens.map(token => token.rawContext), raw.tokens.map(token => token.context));
 
+// A JSON3 event is the unit of slot identity. Segmentation can split either
+// bracket, both underscores, and even multiple blanks in a single event.
+const splitBody = JSON.stringify({ events: [
+  { tStartMs: 2000, dDurationMs: 3500, segs: [
+    { utf8: "say [ ", tOffsetMs: 0 }, { utf8: "_", tOffsetMs: 600, pPenId: 7 },
+    { utf8: "_ ] and [", tOffsetMs: 1000 }, { utf8: "__ ", tOffsetMs: 1800 },
+    { utf8: "] then [__]!", tOffsetMs: 2300 }
+  ] },
+  { tStartMs: 6000, segs: [{ utf8: "next [__]" }] }
+] });
+for (const withRules of [true, false]) {
+  const { tokens, timeline } = timedText.collectTimedTextData(splitBody, withRules);
+  assert.deepStrictEqual(tokens.map(t => [t.tokenIndex, t.eventIndex, t.eventTokenIndex, t.timeSeconds]), [
+    [0, 0, 0, 2.6], [1, 0, 1, 3.8], [2, 0, 2, 4.3], [3, 1, 0, 6]
+  ]);
+  assert.deepStrictEqual(timeline.map(cue => [cue.firstTokenIndex, cue.tokenCount]), [[0, 3], [3, 1]]);
+  assert.strictEqual(heard(tokens[2]), "say #0 and #1 then");
+  assert.strictEqual(tokens[0].nextWord, "and");
+  assert.strictEqual(tokens[1].nextWord, "then");
+}
+const edits = ["one", "two", "three", "four"].map((word, tokenIndex) => ({ tokenIndex, word }));
+const complete = JSON.parse(timedText.patchTimedTextBodyWithOverrides(splitBody, edits, false));
+assert.deepStrictEqual(complete.events[0].segs.map(s => s.utf8), ["say ", "one", " and ", "two", " then three!"]);
+assert.deepStrictEqual(complete.events[0].segs[1], { utf8: "one", tOffsetMs: 600, pPenId: 7 });
+assert.strictEqual(complete.events[1].segs[0].utf8, "next four");
+const partial = JSON.parse(timedText.patchTimedTextBodyWithOverrides(splitBody, [edits[1]], false));
+assert.deepStrictEqual(partial.events[0].segs.map(s => s.utf8), ["say [ ", "_", "_ ] and ", "two", " then [__]!"]);
+assert.strictEqual(partial.events[1].segs[0].utf8, "next [__]");
+
+const sample = "😀 [\u00a0__ ] [__] now";
+for (let i = 0; i <= sample.length; i++) {
+  for (let j = i; j <= sample.length; j++) {
+    const parts = [sample.slice(0, i), sample.slice(i, j), sample.slice(j)];
+    assert.strictEqual(timedText.replaceSegmentTokens(parts).join(""), sample);
+    assert.strictEqual(timedText.replaceSegmentTokens(parts, k => edits[k].word).join(""), "😀 one two now");
+    const untimed = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 3000, segs: parts.map(utf8 => ({ utf8 })) }] });
+    assert.deepStrictEqual(timedText.collectTimedTextTokens(untimed, false).map(t => t.timeSeconds), [0, 1]);
+  }
+}
+assert.deepStrictEqual(timedText.replaceSegmentTokens(["what the [", "__", "]?"], () => "fuck?"),
+  ["what the ", "fuck", "?"]);
+assert.deepStrictEqual(timedText.replaceSegmentTokens(["what the [__]", " Next"], () => "fuck."),
+  ["what the fuck.", " Next"]);
+
 console.log("timedtext.test.js passed");

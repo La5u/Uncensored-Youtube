@@ -1238,13 +1238,11 @@
       var previous = useOriginal && renderedCaptions.get(segment);
       var text = previous && previous.visible === visible ? previous.original : visible;
 
-      if (index) {
-        fullText += " ";
-      }
+      // Do not insert a synthetic word boundary between the two underscores.
+      if (index && !(fullText.endsWith("_") && text.startsWith("_"))) fullText += " ";
 
       entries.push({
         segment: segment,
-        start: fullText.length,
         visible: visible,
         text: text
       });
@@ -1298,12 +1296,12 @@
   function visibleTokenMapping(text) {
     var video = findVideo();
     var visibleWords = captionWords(text);
+    if (!visibleWords.includes(rules.CENSORED_TOKEN)) return null;
     var timelineWords = nearbyTimelineWords(video && Number.isFinite(video.currentTime) ? video.currentTime : 0);
     var matches = new Map();
     var activeMatches = new Map();
     var start;
 
-    if (!visibleWords.length || !visibleWords.includes(rules.CENSORED_TOKEN)) return null;
     for (start = 0; start + visibleWords.length <= timelineWords.length; start += 1) {
       var mapping = [];
       var anchors = 0;
@@ -1341,26 +1339,14 @@
     if (!options.rulesEnabled && !options.whisperEnabled) return false;
     var snapshot = captionSnapshot(segments, true);
     var mapping = visibleTokenMapping(snapshot.text);
-    var replacements = new Map();
+    var parts = snapshot.entries.map(function original(entry) { return entry.text; });
+    var rendered = mapping ? root.UncensoredTimedText.replaceSegmentTokens(parts, function wordAt(ordinal) {
+      var resolution = resolutionForTokenIndex(mapping[ordinal]);
+      return resolution && resolutionEnabled(resolution) ? resolution.word : undefined;
+    }) : parts;
     var changed = false;
-    var match;
-    var ordinal = 0;
-
-    CENSORED_TOKEN_GLOBAL_REGEX.lastIndex = 0;
-    while (mapping && (match = CENSORED_TOKEN_GLOBAL_REGEX.exec(snapshot.text)) !== null) {
-      var resolution = resolutionForTokenIndex(mapping[ordinal++]);
-      var entry = snapshot.entries.find(function findEntry(candidate) {
-        return match.index >= candidate.start && match.index < candidate.start + candidate.text.length;
-      });
-      if (entry && resolution && resolutionEnabled(resolution)) {
-        if (!replacements.has(entry)) replacements.set(entry, []);
-        replacements.get(entry).push({ index: match.index - entry.start, length: match[0].length, word: resolution.word });
-      }
-    }
-    snapshot.entries.forEach(function render(entry) {
-      var text = (replacements.get(entry) || []).reverse().reduce(function replaceSlot(value, slot) {
-        return value.slice(0, slot.index) + slot.word + value.slice(slot.index + slot.length);
-      }, entry.text);
+    snapshot.entries.forEach(function render(entry, index) {
+      var text = rendered[index];
       if (text === entry.text) renderedCaptions.delete(entry.segment);
       else renderedCaptions.set(entry.segment, { original: entry.text, visible: text });
       if (text === entry.visible) return;

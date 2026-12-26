@@ -21,10 +21,12 @@
   var NEXT_WORD_SECONDS = 2;
   var deterministicAnalysisCache = null;
 
+  function segmentText(seg) {
+    return seg && typeof seg.utf8 === "string" ? seg.utf8 : "";
+  }
+
   function getEventText(event) {
-    return event.segs.map(function collectText(seg) {
-      return seg && typeof seg.utf8 === "string" ? seg.utf8 : "";
-    }).join("");
+    return event.segs.map(segmentText).join("");
   }
 
   function countCensoredTokens(text) {
@@ -34,24 +36,39 @@
     return matches ? matches.length : 0;
   }
 
-  function patchEventSegments(segs, replacements, tokenOffset) {
-    var tokenIndex = tokenOffset;
+  // A single marker can straddle JSON3 segments or rendered spans. Work
+  // backwards in original coordinates and keep the word on the first "_"
+  // (the timed part). With no callback, just reunite the marker for scoring.
+  function replaceSegmentTokens(parts, replacementAt, text) {
+    if (text === undefined) text = parts.join("");
+    var matches = Array.from(text.matchAll(CENSORED_TOKEN_COUNT_REGEX));
+    var result = parts.slice();
+    var part = parts.length - 1;
+    var end = text.length;
 
-    segs.forEach(function patchSegment(seg) {
-      if (!seg || typeof seg.utf8 !== "string") {
-        return;
+    for (var i = matches.length - 1; i >= 0; i--) {
+      var match = matches[i];
+      var word = replacementAt ? replacementAt(i, match[0]) : match[0];
+      if (word === undefined) continue;
+      var start = match.index;
+      var stop = start + match[0].length;
+      // Some rules include the caption's own terminal mark in their result.
+      if (replacementAt && stop < text.length && /[.!?]$/.test(word) && word.endsWith(text.charAt(stop))) {
+        word = word.slice(0, -1);
       }
-
-      var patchedText = seg.utf8.replace(CENSORED_TOKEN_REGEX, function replaceToken(token) {
-        var replacement = replacements.get(tokenIndex);
-        tokenIndex += 1;
-        return replacement === undefined ? token : replacement;
-      });
-
-      if (patchedText !== seg.utf8) {
-        seg.utf8 = patchedText;
+      var anchor = start + match[0].indexOf("_");
+      while (part >= 0 && end > start) {
+        var begin = end - parts[part].length;
+        if (begin < stop) {
+          result[part] = result[part].slice(0, Math.max(0, start - begin)) +
+            (begin <= anchor && anchor < end ? word : "") + result[part].slice(stop - begin);
+        }
+        if (begin <= start) break;
+        end = begin;
+        part--;
       }
-    });
+    }
+    return result;
   }
 
   function spokenUnitCount(text) {
@@ -82,7 +99,7 @@
     return fixedPage || durationMs <= 0 ? nextStartMs - startMs : durationMs;
   }
 
-  function tokenTimeSeconds(payload, event, eventIndex, seg, segIndex, tokenOffset, eventText, nextEventStarts) {
+  function tokenTimeSeconds(payload, event, eventIndex, seg, tokenOffset, eventText, nextEventStarts) {
     var startMs = typeof event.tStartMs === "number" ? event.tStartMs : 0;
     var offsetMs;
     var durationMs;
@@ -96,11 +113,7 @@
 
     units = spokenUnitCount(eventText);
     if (durationMs > 0 && units > 1) {
-      offsetMs = durationMs * spokenUnitCount(
-        event.segs.slice(0, segIndex).map(function precedingText(candidate) {
-          return candidate && candidate.utf8 || "";
-        }).join("") + seg.utf8.slice(0, tokenOffset)
-      ) / units;
+      offsetMs = durationMs * spokenUnitCount(eventText.slice(0, tokenOffset)) / units;
     } else {
       offsetMs = 0;
     }
@@ -203,7 +216,11 @@
       }
 
       var eventText = eventTexts[eventIndex];
-      var hasSiblingTokens = deterministicByTokenIndex.size && countCensoredTokens(eventText) > 1;
+      var blankCount = countCensoredTokens(eventText);
+      var hasSiblingTokens = deterministicByTokenIndex.size && blankCount > 1;
+      var parts = blankCount && event.segs.length > 1
+        ? replaceSegmentTokens(event.segs.map(segmentText), null, eventText) : null;
+      var cursor = 0;
       var firstEventTokenIndex = tokenIndex;
       var eventTokenIndex = 0;
       var contextBefore = options && options.contextBefore != null ? options.contextBefore : 1;
@@ -215,22 +232,25 @@
           return;
         }
 
-        seg.utf8.replace(SPOKEN_PIECE_REGEX, function collectSpoken(piece, offset) {
+        var text = parts ? parts[segIndex] : seg.utf8;
+        var segmentStart = cursor;
+        cursor += text.length;
+        text.replace(SPOKEN_PIECE_REGEX, function collectSpoken(piece, offset) {
           spoken.push({
             word: piece,
             censored: CENSORED_TOKEN_EXACT_REGEX.test(piece),
-            time: tokenTimeSeconds(payload, event, eventIndex, seg, segIndex, offset, eventText, nextEventStarts)
+            time: tokenTimeSeconds(payload, event, eventIndex, seg, segmentStart + offset, eventText, nextEventStarts)
           });
           return piece;
         });
-        seg.utf8.replace(CENSORED_TOKEN_REGEX, function collectToken(match, offset) {
+        text.replace(CENSORED_TOKEN_REGEX, function collectToken(match, offset) {
           var deterministic = deterministicByTokenIndex.get(tokenIndex);
 
           tokens.push({
             tokenIndex: tokenIndex,
             eventTokenIndex: eventTokenIndex,
             eventIndex: eventIndex,
-            timeSeconds: tokenTimeSeconds(payload, event, eventIndex, seg, segIndex, offset, eventText, nextEventStarts),
+            timeSeconds: tokenTimeSeconds(payload, event, eventIndex, seg, segmentStart + offset, eventText, nextEventStarts),
             context: contextForToken(visibleEvents, position, tokenIndex, firstEventTokenIndex, deterministicByTokenIndex, contextBefore, contextAfter),
             rawContext: hasSiblingTokens
               ? contextForToken(visibleEvents, position, tokenIndex, firstEventTokenIndex, noRules, contextBefore, contextAfter)
@@ -395,7 +415,12 @@
         return;
       }
 
-      patchEventSegments(event.segs, replacementByTokenIndex, tokenOffset);
+      var parts = replaceSegmentTokens(event.segs.map(segmentText), function replacementAt(index) {
+        return replacementByTokenIndex.get(tokenOffset + index);
+      }, eventText);
+      event.segs.forEach(function patch(seg, index) {
+        if (seg && typeof seg.utf8 === "string") seg.utf8 = parts[index];
+      });
       tokenOffset += eventTokenCount;
     });
 
@@ -459,6 +484,7 @@
   }
 
   var exports = Object.freeze({
+    replaceSegmentTokens: replaceSegmentTokens,
     patchTimedTextBodyWithOverrides: patchTimedTextBodyWithOverrides,
     collectTimedTextData: collectTimedTextData,
     collectTimedTextTokens: collectTimedTextTokens
