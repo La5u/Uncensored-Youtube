@@ -251,6 +251,30 @@ for (const chromium of [false, true]) {
     assert.equal(h.workers.length, 2);
   });
 
+  test(name + " expires a waiting text request without interrupting an active tab's score", async () => {
+    const h = harness(chromium);
+    const first = h.request(1, "scoreText");
+    const next = h.request(2, "scoreText");
+    const waiting = h.request(3, "loadTextModel");
+    await h.flush();
+    const [text] = h.workers;
+    assert.equal(text.posts.length, 1);
+    h.tick(21000);
+    text.respond(0, { decision: { word: "first" } });
+    assert.equal((await first).word, "first");
+    h.tick(4000);
+    assert.equal((await waiting).error, "Worker queue timed out");
+    h.tick(25000);
+    assert.ok(!text.stopped);
+    text.respond(1, { decision: { word: "second" } });
+    assert.equal((await next).word, "second");
+    assert.equal(text.posts.length, 2);
+    const retry = h.request(3, "loadTextModel");
+    await h.flush();
+    text.respond(2, { win: 12 });
+    assert.equal((await retry).win, 12);
+  });
+
   test(name + " routes overlapping scores separately from audio and recovers after a crash", async () => {
     const h = harness(chromium);
     const one = h.request(1, "loadTextModel");
@@ -266,12 +290,16 @@ for (const chromium of [false, true]) {
     const whisper = h.workers[1];
     assert.ok(whisper.url.endsWith("/whisper-module-worker.js"));
     assert.equal(whisper.posts[0].transfer[0], audio);
+    assert.equal(text.posts.length, 1);
+    text.respond(0, { win: 12 });
+    assert.equal((await one).win, 12);
+    assert.equal((await sharedLoad).win, 12);
     assert.equal(text.posts[1].data.left[0], "word");
-    text.respond(1, { decision: { word: "answer" } });
-    assert.equal((await two).word, "answer");
+    const queued = h.request(1, "scoreText");
+    await h.flush();
     text.onerror({ message: "lost text" });
-    assert.equal((await one).error, "lost text");
-    assert.equal((await sharedLoad).error, "lost text");
+    assert.equal((await two).error, "lost text");
+    assert.equal((await queued).error, "lost text");
     assert.ok(text.stopped);
     assert.ok(!whisper.stopped);
     const again = h.request(1, "scoreText", { left: [], right: [] });

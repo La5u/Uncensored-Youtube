@@ -162,7 +162,8 @@
   // ── Local inference via extension host ──
 
   function bgMessage(type, data) {
-    // The host allows 60 s queued, then 60 s to score or 30 s to preload.
+    // Audio gets 60 s queued, then 60 s to score or 30 s to preload.
+    // Text gets 25 s queued and 30 s active.
     // Leave room for transport so a caller retry can't duplicate a live job.
     var timeoutMs = type === "transcribe" ? 125000 : type === "preload" ? 95000 : 60000;
     return new Promise(function bg(resolve, reject) {

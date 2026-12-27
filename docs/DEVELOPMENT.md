@@ -32,10 +32,11 @@ Whisper contract: `transcribeDetailed` resolves a decision with a string `word` 
 valid abstention); model/initialization exceptions reject, and worker/host failures arrive as
 errors, never as empty decisions. The page caller retries a failure once after 250 ms, then
 abstains. Navigation, caption/mode and seek epochs invalidate outstanding results; cancellation
-must not poison the new queue's failed-token cache. The shared host runs Whisper jobs
-serially. A waiter expires after 60 s without disturbing the current job. An active
-transcription gets 60 s and a preload gets 30 s. An active timeout resets that worker
-and rejects its queued jobs.
+must not poison the new queue's failed-token cache. The shared host runs one job
+per worker. A waiting Whisper request expires after 60 s without disturbing the
+current job. An active transcription gets 60 s and a preload gets 30 s. Text
+requests wait up to 25 s for the separate text worker and get 30 s once active.
+An active timeout resets that worker and rejects its queued jobs.
 
 `build.sh` stages only runtime formats (`js`, `mjs`, `html`, `css`, `json`, `png`, `wasm`,
 `onnx`, `bin`). Keep scratch code out of `src/`; update the filter and its test for a new asset type.

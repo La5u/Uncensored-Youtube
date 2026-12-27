@@ -5,7 +5,7 @@
 
   var runtime = (root.browser || root.chrome).runtime;
 
-  function channel(script, serial) {
+  function channel(script, queueTimeoutMs) {
     var worker = null;
     var nextId = 1;
     var pending = new Map();
@@ -38,10 +38,8 @@
         if (message.ok) request.resolve(message.decision || message);
         else request.reject(new Error(message.error || "Worker failed"));
         // A failed transfer must not strand the next tab in the queue.
-        if (serial) {
-          for (var next of pending.values()) {
-            if (post(next)) break;
-          }
+        for (var next of pending.values()) {
+          if (post(next)) break;
         }
       };
       created.onerror = function workerError(event) {
@@ -76,13 +74,13 @@
         job.reject = reject;
         if (load) loading = job;
         pending.set(job.id, job);
-        // Whisper runs one job at a time. Expire waiters locally, before transfer.
-        if (serial && pending.size > 1) {
+        // Each worker scores one job at a time. Expire waiters locally, before transfer.
+        if (pending.size > 1) {
           job.waiting = true;
           job.timer = setTimeout(function queueTimeout() {
             remove(job);
             reject(new Error("Worker queue timed out"));
-          }, 60000);
+          }, queueTimeoutMs);
         } else {
           post(job);
         }
@@ -93,8 +91,8 @@
     return { request: request, stop: stop };
   }
 
-  var text = channel("src/text-model-worker.mjs");
-  var whisper = channel("src/whisper-module-worker.js", true);
+  var text = channel("src/text-model-worker.mjs", 25000);
+  var whisper = channel("src/whisper-module-worker.js", 60000);
   root.UncensoredInferenceHost = Object.freeze({
     request: function request(type, data) {
       if (type === "loadTextModel" || type === "scoreText") return text.request(type, data);
