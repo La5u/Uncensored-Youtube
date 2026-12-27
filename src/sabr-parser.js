@@ -3,6 +3,8 @@
   var root = typeof globalThis !== "undefined" ? globalThis : this;
 
   var MAX_PART_BYTES = 2 * 1024 * 1024;
+  // Large video parts can be skipped without allocating their declared size.
+  var MAX_SKIP_BYTES = 64 * 1024 * 1024;
   // Per-stream budgets for init chunks, unfinished segments and media headers; a stream
   // that exceeds them is retired rather than allowed to grow without bound.
   var MAX_RETAINED_BYTES = 16 * 1024 * 1024;
@@ -143,26 +145,28 @@
     var retired = false;
     var onSegment = options && options.onSegment;
     var onInitSegment = options && options.onInitSegment;
-    var isVideo = options && options.isVideo;
-
-    function resetScratch() {
-      prefixLength = 0;
-      pending = null;
-      // Discard unfinished data with its headers, even if the next frame reuses an ID.
-      audio.forEach(function discardMedia(entry) {
-        Object.keys(entry.activeSegments).forEach(function release(id) {
-          retainedBytes -= entry.activeSegments[id].bytes;
-        });
-        entry.activeSegments = Object.create(null);
-      });
-      headers = Object.create(null);
-      headerCount = 0;
-    }
+    var onInitComplete = options && options.onInitComplete;
+    var skipMedia = options && options.skipMedia;
 
     function resetState() {
       audio.clear();
       retainedBytes = 0;
-      resetScratch();
+      prefixLength = 0;
+      pending = null;
+      headers = Object.create(null);
+      headerCount = 0;
+    }
+
+    function retire() {
+      resetState();
+      retired = true;
+      return false;
+    }
+
+    function hasOpenInit(itag) {
+      return Object.keys(headers).some(function openInit(id) {
+        return headers[id].itag === itag && headers[id].isInitSeg;
+      });
     }
 
     function appendAudioChunk(header, chunk) {
@@ -183,22 +187,8 @@
         audio.set(key, entry);
       }
 
-      // Wait for the init headers to close. Both the magic and the codec
-      // can span multiple headers, and more init bytes invalidate the verdict.
-      if (isVideo && !header.isInitSeg && entry.video !== false) {
-        var initializing = Object.keys(headers).some(function openInit(id) {
-          return headers[id].itag === header.itag && headers[id].isInitSeg;
-        });
-        if (!initializing && entry.video === undefined) {
-          entry.video = isVideo(key, entry.initChunks);
-        }
-        if (!initializing && entry.video) return;
-      }
-
       retainedBytes += chunk.length;
-      chunk = chunk.slice();
       if (header.isInitSeg) {
-        entry.video = undefined;
         entry.initChunks.push(chunk);
         if (onInitSegment) {
           onInitSegment(header.itag, chunk);
@@ -243,29 +233,14 @@
       }
     }
 
-    function handlePart(type, data) {
-      var headerId;
-      var header;
-
-      if (type === 20) {
-        header = parseMediaHeader(data);
-        if (header.headerId !== undefined) {
-          if (!headers[header.headerId]) headerCount += 1;
-          else finalizeSegment(header.headerId, true);
-          headers[header.headerId] = header;
-        }
-      } else if (type === 21 && data.length) {
-        headerId = readUmpVarint(data, 0);
-        if (headerId && headers[headerId.value]) {
-          appendAudioChunk(headers[headerId.value], data.subarray(headerId.offset));
-        }
-      } else if (type === 22) {
-        headerId = readUmpVarint(data, 0);
-        if (headerId) {
-          finalizeSegment(headerId.value);
-          if (headers[headerId.value]) headerCount -= 1;
-          delete headers[headerId.value];
-        }
+    function closeHeader(id, discard) {
+      var header = headers[id];
+      if (!header) return;
+      finalizeSegment(id, discard);
+      headerCount -= 1;
+      delete headers[id];
+      if (header.isInitSeg && onInitComplete && !hasOpenInit(header.itag)) {
+        onInitComplete(header.itag);
       }
     }
 
@@ -277,37 +252,71 @@
         var bytes = new Uint8Array(buffer);
         var offset = 0;
         while (offset < bytes.length) {
-          if (pending) {
-            var count = Math.min(bytes.length - offset, pending.data.length - pending.used);
-            pending.data.set(bytes.subarray(offset, offset + count), pending.used);
-            pending.used += count;
-            offset += count;
-            if (pending.used < pending.data.length) return true;
-            handlePart(pending.type, pending.data);
-            pending = null;
-          } else {
+          if (!pending) {
             prefix[prefixLength++] = bytes[offset++];
             var view = prefix.subarray(0, prefixLength);
             var type = readUmpVarint(view, 0);
             var size = type && readUmpVarint(view, type.offset);
             if (!size) continue;
             prefixLength = 0;
-            if (size.value > MAX_PART_BYTES) {
-              resetScratch();
-              return false;
+            if (!size.value) continue;
+            if (size.value > MAX_SKIP_BYTES || (type.value === 20 && size.value > MAX_PART_BYTES)) {
+              return retire();
             }
-            if (size.value > bytes.length - offset) {
-              pending = { type: type.value, data: new Uint8Array(size.value), used: 0 };
-              continue;
+            pending = {
+              type: type.value, remaining: size.value, used: 0,
+              needsId: type.value === 21 || type.value === 22,
+              oversized: size.value > MAX_PART_BYTES
+            };
+            continue;
+          }
+
+          // Read just the media ID before deciding whether to copy the body.
+          // Even discarded parts must consume exactly their own payload.
+          if (pending.needsId) {
+            prefix[prefixLength++] = bytes[offset++];
+            pending.remaining -= 1;
+            var id = readUmpVarint(prefix.subarray(0, prefixLength), 0);
+            if (!id && pending.remaining) continue;
+            prefixLength = 0;
+            pending.needsId = false;
+            var header = id && headers[id.value];
+            if (header && pending.type === 22) {
+              pending.endId = id.value;
+            } else if (header && pending.oversized) {
+              if (header.isInitSeg) return retire();
+              closeHeader(id.value, true);
+            } else if (header && (header.isInitSeg || !skipMedia ||
+                hasOpenInit(header.itag) || !skipMedia(header.itag))) {
+              pending.header = header;
             }
-            handlePart(type.value, bytes.subarray(offset, offset + size.value));
-            offset += size.value;
           }
-          if (retainedBytes > MAX_RETAINED_BYTES || headerCount > MAX_HEADERS) {
-            resetState();
-            retired = true;
-            return false;
+
+          var count = Math.min(bytes.length - offset, pending.remaining);
+          if (pending.type === 20 && !pending.data && count === pending.remaining) {
+            pending.data = bytes.subarray(offset, offset + count);
+          } else if (pending.type === 20 || pending.header) {
+            if (!pending.data) pending.data = new Uint8Array(pending.remaining);
+            pending.data.set(bytes.subarray(offset, offset + count), pending.used);
+            pending.used += count;
           }
+          pending.remaining -= count;
+          offset += count;
+          if (pending.remaining) return true;
+          if (pending.type === 20) {
+            var media = parseMediaHeader(pending.data);
+            if (media.headerId !== undefined) {
+              if (!headers[media.headerId]) headerCount += 1;
+              else finalizeSegment(media.headerId, true);
+              headers[media.headerId] = media;
+            }
+          } else if (pending.header) {
+            appendAudioChunk(pending.header, pending.data);
+          } else if (pending.endId !== undefined) {
+            closeHeader(pending.endId);
+          }
+          pending = null;
+          if (retainedBytes > MAX_RETAINED_BYTES || headerCount > MAX_HEADERS || audio.size > MAX_HEADERS) return retire();
         }
         return true;
       },
@@ -315,6 +324,8 @@
         return retired;
       },
       flush: function flush() {
+        // A missing end marker is recoverable. A truncated media body isn't.
+        if (pending && pending.header) closeHeader(pending.header.headerId, true);
         Object.keys(headers).forEach(function finish(id) { finalizeSegment(id); });
         prefixLength = 0;
         pending = null;
@@ -326,19 +337,25 @@
     };
   }
 
-  function hasWebmHeader(chunks) {
-    var magic = [0x1a, 0x45, 0xdf, 0xa3];
-    var matched = 0;
+  function hasMagic(chunks, magic, offset) {
+    var matched = -offset;
     for (var i = 0; chunks && i < chunks.length; i += 1) {
       for (var j = 0; j < chunks[i].length; j += 1) {
-        if (chunks[i][j] !== magic[matched++]) return false;
-        if (matched === magic.length) return true;
+        if (matched >= 0 && chunks[i][j] !== magic[matched]) return false;
+        if (++matched === magic.length) return true;
       }
     }
     return false;
   }
 
+  function hasWebmHeader(chunks) {
+    return hasMagic(chunks, [0x1a, 0x45, 0xdf, 0xa3], 0);
+  }
+
   function initCodec(chunks) {
+    // ISO BMFF begins with a box size followed by "ftyp". Neither MP4
+    // video nor MP4 audio can be consumed by the WebM decoder.
+    if (hasMagic(chunks, [0x66, 0x74, 0x79, 0x70], 4)) return "mp4";
     if (!hasWebmHeader(chunks)) return;
     var bytes = new Uint8Array(chunksToArrayBuffer(chunks));
     var text = new TextDecoder("latin1").decode(bytes);
@@ -356,15 +373,19 @@
     function completeInitFor(state, itag) {
       var key = String(itag);
       var pending = state.pending.get(key);
-
-      if (hasWebmHeader(pending)) {
-        // A handful of audio itags is normal; do not let streams grow this cache without bound.
+      if (!pending) return initByItag.get(key);
+      if (pending.codec) return pending;
+      pending.codec = initCodec(pending.chunks) || "unknown";
+      if (pending.codec !== "unknown") {
+        // Snapshot completed chunks. Later init fragments in this stream
+        // must not mutate another response's active initialization.
         if (initByItag.size >= 16 && !initByItag.has(key)) initByItag.clear();
-        initByItag.set(key, pending);
-        return pending;
+        initByItag.set(key, {
+          codec: pending.codec,
+          chunks: pending.codec === "audio" ? pending.chunks.slice() : []
+        });
       }
-
-      return pending || initByItag.get(key);
+      return pending;
     }
 
     function parserFor(streamId) {
@@ -375,21 +396,26 @@
       var state = { pending: new Map(), segments: [] };
 
       state.parser = createParser({
-        isVideo: function knownVideo(key, chunks) {
-          return initCodec(chunks.length ? chunks : initByItag.get(key)) === "video";
+        skipMedia: function unsupportedMedia(itag) {
+          var init = completeInitFor(state, itag);
+          return init && (init.codec === "video" || init.codec === "mp4");
         },
         onInitSegment: function rememberInit(itag, chunk) {
           var key = String(itag);
-          var chunks = state.pending.get(key) || [];
-          chunks.push(chunk);
-          state.pending.set(key, chunks);
+          var init = state.pending.get(key) || { chunks: [] };
+          init.chunks.push(chunk);
+          init.codec = null;
+          state.pending.set(key, init);
+        },
+        onInitComplete: function publishInit(itag) {
+          completeInitFor(state, itag);
         },
         onSegment: function emitSegment(segment) {
           var chunks = segment.chunks;
           var init = completeInitFor(state, segment.itag);
 
-          if (initCodec(init) !== "audio") return;
-          if (!hasWebmHeader(chunks)) chunks = init.concat(chunks);
+          if (!init || init.codec !== "audio") return;
+          if (!hasWebmHeader(chunks)) chunks = init.chunks.concat(chunks);
           if (!hasWebmHeader(chunks)) return;
 
           state.segments.push({
@@ -418,7 +444,7 @@
             if (state && !state.parser.push(message.buffer) && state.parser.retired()) {
               parsers.delete(message.streamId);
               ignoredStreams.add(message.streamId);
-              state = null;
+              // Keep segments completed earlier in this same fetch chunk.
             }
           }
         } else if (message.type === "end") {
@@ -426,7 +452,7 @@
           state = parsers.get(message.streamId);
           if (state) {
             state.parser.flush();
-            state.pending.forEach(function publishInit(chunks, itag) {
+            state.pending.forEach(function publishInit(init, itag) {
               completeInitFor(state, itag);
             });
             parsers.delete(message.streamId);

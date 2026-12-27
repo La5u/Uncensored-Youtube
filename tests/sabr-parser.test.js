@@ -214,9 +214,11 @@ for (const size of [1200 * 1024, 2 * MiB]) {
 const recoveredSegments = [];
 const malformed = sabr.createParser({ onSegment: segment => recoveredSegments.push(segment) });
 malformed.push(mediaStart.buffer);
-assert.strictEqual(malformed.push(Uint8Array.of(21, 0xe1, 0, 0).buffer), true);
-assert.strictEqual(malformed.push(Uint8Array.of(2).buffer), false, "reject 2 MiB + 1 before buffering");
-assert.strictEqual(malformed.retired(), false);
+assert.strictEqual(malformed.push(Uint8Array.of(21, 0xf0, 0, 0, 0).buffer), true);
+assert.strictEqual(malformed.push(Uint8Array.of(255).buffer), false, "retire an implausibly large frame");
+assert.strictEqual(malformed.retired(), true);
+assert.strictEqual(malformed.push(payload.buffer), false, "never resume in the middle of a payload");
+malformed.reset();
 for (const byte of concat([part(21, []), part(21, [0xf0]), payload])) {
   assert.strictEqual(malformed.push(Uint8Array.of(byte).buffer), true);
 }
@@ -246,6 +248,62 @@ assert.strictEqual(budgetDecoder.push({ type: "chunk", streamId: 9, buffer: medi
   "a retired stream frees its parser slot");
 
 const videoHeader = part(20, header({ headerId: 5, itag: 248 }));
+// Include real payload bytes with a valid-looking UMP frame inside. A skipped
+// part must consume precisely its declared length, including across reads.
+for (const type of [21, 99]) {
+  const decoder = sabr.createStreamDecoder();
+  const data = new Uint8Array(2 * MiB + 1).fill(0xbd);
+  data[0] = 5;
+  data.set(mediaPayload, 65531);
+  const large = part(type, data);
+  feed(decoder, concat([decoderInit, videoHeader, mediaStart]));
+  for (let i = 0; i < large.length - 1; i += 65536) {
+    assert.deepStrictEqual(feed(decoder, large.slice(i, Math.min(i + 65536, large.length - 1))), []);
+  }
+  assert.deepStrictEqual(feed(decoder, concat([large.slice(-1), part(22, [2]), mediaPayload])),
+    [decoded[0], decoded[0]], "oversized video and metadata must preserve adjacent audio");
+}
+
+const oversized = [];
+const largeParser = sabr.createParser({ onSegment: segment => oversized.push(segment) });
+largeParser.push(mediaStart.buffer);
+largeParser.push(part(21, concat([[2], new Uint8Array(2 * MiB)])).buffer);
+largeParser.push(concat([part(21, [2, 0]), part(22, [2]), mediaPayload]).buffer);
+assert.strictEqual(oversized.length, 1, "discard the entire segment if a middle part was dropped");
+assert.strictEqual(oversized[0].bytes, 3);
+
+const fragmented = sabr.createStreamDecoder();
+const id300 = [0xac, 4];
+const interleaved = concat([decoderInit,
+  part(20, header({ headerId: 300, itag: 140, startMs: 1200, durationMs: 300 })),
+  part(21, [...id300, 20, 21, 22]), part(22, id300)]);
+const singleBytes = [];
+for (const byte of interleaved) singleBytes.push(...feed(fragmented, Uint8Array.of(byte)));
+assert.deepStrictEqual(singleBytes, decoded, "media IDs can straddle reads too");
+const invalidSize = [21, 0xf0, 0, 0, 0, 255];
+assert.deepStrictEqual(feed(fragmented, concat([mediaPayload, invalidSize])), decoded);
+assert.deepStrictEqual(feed(fragmented, mediaPayload), [], "retired responses cannot restart on a clean chunk");
+
+const truncated = sabr.createStreamDecoder();
+feed(truncated, concat([decoderInit, mediaStart, part(21, [2, 1, 2]).slice(0, -1)]));
+assert.deepStrictEqual(truncated.push({ type: "end", streamId: 1 }), []);
+
+const mp4 = Uint8Array.from([0, 0, 0, 16, ...Buffer.from("ftypisom"), 0, 0, 0, 0, 0, 0, 0, 8, ...Buffer.from("moov")]);
+for (const streamId of [1, 2]) {
+  const decoder = sabr.createStreamDecoder();
+  feed(decoder, concat([
+    part(20, header({ headerId: 3, itag: 248, isInitSeg: true })),
+    part(21, concat([[3], mp4.slice(0, 6)])), part(21, concat([[3], mp4.slice(6)])), part(22, [3])
+  ]));
+  feed(decoder, concat([decoderInit, videoHeader, mediaStart]), streamId);
+  for (let i = 0; i < 17; i++) {
+    feed(decoder, megabyte.slice(0, 6), streamId);
+    feed(decoder, megabyte.slice(6), streamId);
+  }
+  assert.deepStrictEqual(feed(decoder, part(22, [2]), streamId), decoded,
+    "closed ISO BMFF init must spare the WebM audio budget here and in concurrent responses");
+}
+
 function initFor(itag, codec) {
   return concat([
     part(20, header({ headerId: 3, itag, isInitSeg: true })),
