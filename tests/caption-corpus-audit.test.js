@@ -38,6 +38,10 @@ const caption = (utf8, tStartMs = 0) => ({ events: [{ tStartMs, segs: [{ utf8 }]
 const sparse = directSlotLabels(caption("say [__] then [__]"), caption("say nothing then shit"));
 assert.deepStrictEqual(sparse.byToken, new Map([[1, "shit"]]));
 assert.strictEqual(sparse.slotCount, 2);
+assert.deepStrictEqual(directSlotLabels(caption("dog [__] and total [__]"),
+  caption("dog shit and total dogshit")).labels, ["shit", "dogshit"]);
+assert.deepStrictEqual(directSlotLabels(caption("total [__] plus [__] show"),
+  caption("total shitshow plus shit show")).labels, ["shitshow", "shit"]);
 assert.strictEqual(directSlotLabels(caption("[__]"), caption("shit", 100)), null);
 assert.strictEqual(directSlotLabels(caption("word"), caption("different")), null);
 assert.strictEqual(reportEvidenceStatus({ queueComplete: true, channels: [{ queueComplete: false }] }), "incomplete");

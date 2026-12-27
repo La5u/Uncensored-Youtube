@@ -185,9 +185,9 @@ function directSlotLabels(auto, manual) {
     const source = parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(.*?)");
     const match = new RegExp(`^${source}$`, "su").exec(reference);
     if (!match) return null;
-    match.slice(1).forEach((value) => {
+    match.slice(1).forEach((value, slot) => {
       const words = groundTruthWords(value);
-      if (words.length === 1) byToken.set(slotCount, normalizeCompoundLabel(words[0], text));
+      if (words.length === 1) byToken.set(slotCount, normalizeCompoundLabel(words[0], parts[slot] + "[__]" + parts[slot + 1]));
       else {
         const text = value.toLowerCase().replace(/\s+/gu, " ").trim() || "(empty)";
         unknown[text] = (unknown[text] || 0) + 1;

@@ -20,6 +20,16 @@ test("tokenizeStream preserves blanks, punctuation, contractions and strips non-
   assert.deepEqual(textModel.tokenizeStream("I\u2019m [ __ ] done."), ["I'm", "[__]", "done", "."]);
 });
 
+test("nested caption labels cannot fabricate blanks or shift the rest of the track", () => {
+  for (const label of ["[\n[music]__]", "[ [music] __]", "[__[laughter]]"]) {
+    assert.deepEqual(textModel.prepareTrack(label).blankOffsets, []);
+    const track = textModel.prepareTrack(["lead [__]", label, "tail [__] end"]);
+    assert.deepEqual(track.blankOffsets, [1, 3]);
+    assert.deepEqual(textModel.slicesAt(1, track, 1), { left: ["tail"], right: ["end"] });
+  }
+  assert.deepEqual(textModel.tokenizeStream("[noise [ __ ] words]"), ["noise", "[__]", "words"]);
+});
+
 test("decision helpers enforce standalone and rule-agreement thresholds", () => {
   assert.deepEqual(textModel.decideRulesOnly({ word: "fuck", p: 0.88 }, "", false),
     { word: "fuck", evidence: "text-model" });

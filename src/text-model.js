@@ -4,7 +4,9 @@
   // over clean synthetic + unlabeled YouTube auto-captions. The extension's
   // text worker optionally accelerates linear layers independently of Whisper.
   var root = typeof globalThis !== "undefined" ? globalThis : this;
-  var STREAM_RE = /\[\s*__\s*\]|>>|[.!?]+|,|[a-z0-9]+(?:['’][a-z0-9]+)*/giu;
+  // Consume labels and blanks in the same pass. Removing a nested label first
+  // can join an outer "[" to "__]" and shift every subsequent blank.
+  var STREAM_RE = /\[\s*__\s*\]|\[[^\[\]\n]*\]|>>|[.!?]+|,|[a-z0-9]+(?:['’][a-z0-9]+)*/giu;
 
   function fnv1a(str) {
     var h = 2166136261;
@@ -111,15 +113,14 @@
   }
 
   function tokenizeStream(text) {
-    var cleaned = String(text || "")
-      .replace(/\u00a0/g, " ")
-      .replace(/\[(?!\s*__\s*\])[^\[\]\n]*\]/g, " ");
+    var cleaned = String(text || "").replace(/\u00a0/g, " ");
     var out = [];
     var m;
     STREAM_RE.lastIndex = 0;
     while ((m = STREAM_RE.exec(cleaned)) !== null) {
       var raw = m[0];
-      out.push(/^\[\s*__\s*\]$/.test(raw) ? "[__]" : raw.replace(/\u2019/g, "'"));
+      if (raw[0] !== "[") out.push(raw.replace(/\u2019/g, "'"));
+      else if (/^\[\s*__\s*\]$/.test(raw)) out.push("[__]");
     }
     return out;
   }
