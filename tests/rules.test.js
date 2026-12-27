@@ -705,10 +705,11 @@ for (const prefix of ["İ", "İ".repeat(45), "qzx. İ 🎶 [ __ ] qzx. İ"]) {
   assert.deepStrictEqual(withPrefix.replacements, expected.replacements);
   assert.deepStrictEqual(withPrefix.trace, expected.trace);
 }
-const exposedBlank = rules.applyDeterministicRules("[\n[music]__] what the [__]", { trace: true });
-assert.deepStrictEqual(exposedBlank.trace.map(({ tokenIndex, textStart, textEnd }) =>
-  [tokenIndex, textStart, textEnd]), [[0, 0, 6], [1, 16, 20]]);
-assert.strictEqual(exposedBlank.replacements[0].tokenIndex, 1);
+// Stripping a sound label must not invent a marker that the raw track never contained.
+const embeddedLabel = rules.applyDeterministicRules("[\n[music]__] what the [__]", { trace: true });
+assert.deepStrictEqual(embeddedLabel.trace.map(({ tokenIndex, textStart, textEnd }) =>
+  [tokenIndex, textStart, textEnd]), [[0, 16, 20]]);
+assert.strictEqual(embeddedLabel.replacements[0].tokenIndex, 0);
 for (const prefix of ["[unclosed [__]", "[laughter [ __ ]]", "[music] [__]"]) {
   const result = rules.applyDeterministicRules("intro " + prefix + " and later what the [__] happens", { trace: true });
   assert.deepStrictEqual(result.replacements.map(x => [x.tokenIndex, x.word]), [[1, "fuck"]]);

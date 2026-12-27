@@ -175,6 +175,13 @@ for (const prefix of ["[unclosed [__]", "[laughter [ __ ]]", "[music] [__]"]) {
   const patched = JSON.parse(timedText.patchTimedTextBodyWithOverrides(body, [], true));
   assert.strictEqual(patched.events[0].segs[0].utf8, text.replace("what the [__]", "what the fuck"));
 }
+for (const prefix of ["[[Music] __]", "[__ [Music]]", "[ [Music][Noise] __ ]", "[\n[Music]__]"]) {
+  const text = prefix + " oh [__] robbie and what the [__] is that";
+  const body = JSON.stringify({ events: [{ segs: [{ utf8: text }] }] });
+  assert.deepStrictEqual(timedText.collectTimedTextTokens(body, true).map(x => x.deterministicWord), ["shit", "fuck"]);
+  const patched = JSON.parse(timedText.patchTimedTextBodyWithOverrides(body, [], true));
+  assert.strictEqual(patched.events[0].segs[0].utf8, prefix + " oh shit robbie and what the fuck is that");
+}
 for (const [text, expected] of [["good [__]...", "good shit..."], ["holy [__]!?", "holy shit!?"]]) {
   const body = JSON.stringify({ events: [{ segs: [{ utf8: text }] }] });
   const patched = JSON.parse(timedText.patchTimedTextBodyWithOverrides(body, [], true));

@@ -517,7 +517,9 @@
   }
 
   function ignoreNonSpeechLabels(text) {
-    return text.replace(/\[(?!\s*__\s*\])[^\[\]\n]*\]/g, " ");
+    // Blanks are already normalized. Strip unmatched opening brackets too,
+    // or removing [Music] from [[Music] __] creates a new, misnumbered blank.
+    return text.replace(/\[(?!__\])(?:[^\[\]\n]*\])?/g, " ");
   }
 
   function phraseContinuesAfterToken(beforeToken) {
