@@ -301,6 +301,26 @@ for (const mode of ["rules", "rules-first"]) {
   });
 }
 
+test("An ad caption matching a content cue cannot show or pin a content word", async () => {
+  let reply;
+  const h = makeHarness([callback => { reply = callback; }]);
+  const raw = "say [__] now";
+  h.video.closest = () => ({});
+  h.audio.setOptions({ whisperFirst: true });
+  h.addAudio();
+  h.audio.rememberTimedTextData({
+    tokens: [{ ...h.token(0), deterministicWord: "fuck" }],
+    timeline: [timedCue(raw, 0, 3)]
+  }, "track-a");
+  await h.advance(0);
+  assert.strictEqual(h.renderCaption(raw), raw);
+  reply({ decision: { decisions: [{ word: "shit", evidence: "candidate-score" }] } });
+  await h.advance(0);
+  assert.strictEqual(h.segments[0].textContent, raw);
+  h.video.closest = () => null;
+  assert.strictEqual(h.renderCaption(raw), "say shit now");
+});
+
 test("Whisper first keeps only painted rules stable and still fills sibling slots", async () => {
   for (const timing of ["early", "before frame", "hidden", "hidden span", "restored tab", "late"]) {
     let reply;

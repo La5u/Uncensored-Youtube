@@ -23,6 +23,7 @@ function part(type, data) {
 function header(fields) {
   return Uint8Array.from([]
     .concat(varint(8), varint(fields.headerId))
+    .concat(fields.videoId ? [18, ...varint(fields.videoId.length), ...Buffer.from(fields.videoId)] : [])
     .concat(varint(24), varint(fields.itag))
     .concat(varint(64), varint(fields.isInitSeg ? 1 : 0))
     .concat(varint(88), varint(fields.startMs || 0))
@@ -127,6 +128,37 @@ const decoderInit = concat([
   part(20, initHeader),
   part(21, concat([Uint8Array.from([1]), webmInit]))
 ]);
+// The watch URL can stay fixed while other videos load in the same player.
+{
+  const videoId = "watch_ID-01";
+  const other = "other_ID-02";
+  function frame(owner, init, data) {
+    return concat([
+      part(20, header({ headerId: 2, itag: 140, isInitSeg: init, videoId: owner })),
+      part(21, [2, ...data]),
+      part(22, [2])
+    ]);
+  }
+  const decoder = sabr.createStreamDecoder();
+  function push(streamId, data) {
+    return decoder.push({ type: "chunk", streamId, videoId, buffer: data.buffer });
+  }
+  assert.deepStrictEqual(push(1, frame(other, true, webmInit)), []);
+  decoder.push({ type: "end", streamId: 1, videoId });
+  assert.deepStrictEqual(push(2, mediaPayload), [], "foreign init must not seed the same-itag cache");
+  decoder.push({ type: "start", streamId: 3, videoId });
+  const mixed = concat([
+    frame(videoId, true, webmInit),
+    mediaStart, // An unrelated header reuses the same ID before MEDIA_END.
+    frame(other, false, [66]),
+    frame(other, true, [...webmInit, 77]),
+    frame(videoId, false, [42])
+  ]);
+  const accepted = Array.from(mixed).flatMap(byte => push(3, Uint8Array.of(byte)));
+  assert.deepStrictEqual(accepted.map(s => [...new Uint8Array(s.buffer)]), [[...webmInit, 42]]);
+  assert.deepStrictEqual(push(4, frame(other, false, [99])), [], "also filter on lazy stream creation");
+  assert.strictEqual(push(4, mediaPayload).length, 1, "headers without an owner remain supported");
+}
 streamDecoder.push({ type: "start", streamId: 1 });
 assert.deepStrictEqual(streamDecoder.push({ type: "chunk", streamId: 1, buffer: decoderInit.buffer }), []);
 const decoded = streamDecoder.push({ type: "chunk", streamId: 1, buffer: mediaPayload.buffer });

@@ -40,6 +40,7 @@
   var captionGeneration = 0;
   var seekGeneration = 0;
   var observedVideo = null;
+  var lastContentTime = 0;
   var lastPatchedCaptionText = "";
   var renderedCaptions = new WeakMap();
   var retryAudio = new Map();
@@ -121,6 +122,7 @@
 
   function resetForNavigation() {
     navigationGeneration += 1;
+    lastContentTime = 0;
     tokenMetadataKnown = false;
     earlyAudio = [];
     displayedRules.clear();
@@ -375,7 +377,7 @@
 
   function bufferEarlyAudio(detail) {
     if (detail.buffer.byteLength > EARLY_AUDIO_BYTES) return;
-    var playheadMs = playheadSeconds() * 1000;
+    var playheadMs = contentTiming().playhead * 1000;
     var bytes = 0;
     var duration = 0;
     var count = 0;
@@ -462,7 +464,6 @@
   function encodedSegmentNeeded(detail) {
     var startTime;
     var endTime;
-    var needed = false;
 
     if (!pendingTokens.size) return false;
     if (!Number.isFinite(detail.startMs) || !Number.isFinite(detail.durationMs)) {
@@ -470,10 +471,7 @@
     }
     startTime = detail.startMs / 1000;
     endTime = startTime + detail.durationMs / 1000;
-    pendingTokens.forEach(function findCoveredToken(token) {
-      if (!needed && tokenNeedsAudio(token, startTime, endTime)) needed = true;
-    });
-    return needed;
+    return segmentNeeded(startTime, endTime, contentTiming());
   }
 
   function readMediaSlice(buffer, startTime, endTime) {
@@ -550,9 +548,8 @@
 
   // Audio ends with the media, so slots near the end must not wait for audio past it.
   // A duration shorter than the slot time belongs to something else (an ad) and is ignored.
-  function tokenWindow(token) {
-    var video = findVideo();
-    var duration = video && video.duration;
+  function tokenWindow(token, timing) {
+    var duration = timing.duration;
     var endTime = token.timeSeconds + AUDIO_AFTER_SECONDS;
     return {
       startTime: Math.max(0, token.timeSeconds - AUDIO_BEFORE_SECONDS),
@@ -818,7 +815,7 @@
   }
 
   function nextUnscoredTextToken() {
-    var playhead = playheadSeconds();
+    var playhead = contentTiming().playhead;
     var bestUpcoming = null;
     var bestEarlier = null;
     for (var i = 0; i < captionTokens.length; i += 1) {
@@ -890,8 +887,9 @@
 
   function resolveGroupFromMedia(group) {
     var retained = retryAudio.get(group[0].cacheKey);
-    var startTime = retained ? retained.startTime : tokenWindow(group[0]).startTime;
-    var pcm = retained ? retained.pcm : readMediaWindow(startTime, tokenWindow(group[group.length - 1]).endTime);
+    var timing = contentTiming();
+    var startTime = retained ? retained.startTime : tokenWindow(group[0], timing).startTime;
+    var pcm = retained ? retained.pcm : readMediaWindow(startTime, tokenWindow(group[group.length - 1], timing).endTime);
     var acousticHead = options.acousticHead;
     var textAssisted = false;
 
@@ -983,15 +981,20 @@
       : "";
   }
 
-  function playheadSeconds() {
+  // The player can prefetch the main track while the video element reports
+  // an ad's clock and duration. Read the DOM once per pass over pending slots.
+  function contentTiming() {
     var video = findVideo();
-    return video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    if (video && video.closest && video.closest(".ad-showing, .ad-interrupting")) {
+      return { playhead: lastContentTime, ad: true };
+    }
+    if (video && Number.isFinite(video.currentTime)) lastContentTime = video.currentTime;
+    return { playhead: lastContentTime, duration: video && video.duration };
   }
 
   // Slots the viewer has already passed are not scored and their audio is released;
   // they stay pending so seeking back makes them eligible again.
   function tokenPassed(token, playhead) {
-    if (playhead === undefined) playhead = playheadSeconds();
     // A rolling cue may still be visible on a late seek. Bound bogus durations
     // so an old cue can't hold an entire video's audio or starve new slots.
     return token.timeSeconds < playhead - SLOT_GRACE_SECONDS &&
@@ -1000,9 +1003,9 @@
 
   // Audio is needed for the 30 s before an unresolved upcoming slot, so it can share
   // a window with earlier slots.
-  function tokenNeedsAudio(token, startTime, endTime) {
-    var window = tokenWindow(token);
-    return shouldResolveWithWhisper(token) && !tokenPassed(token) &&
+  function tokenNeedsAudio(token, startTime, endTime, timing) {
+    var window = tokenWindow(token, timing);
+    return shouldResolveWithWhisper(token) && !tokenPassed(token, timing.playhead) &&
       endTime > window.endTime - WINDOW_SECONDS && startTime < window.endTime;
   }
 
@@ -1010,9 +1013,10 @@
   // caption is drawn. Later slots join its window while the window stays within
   // Whisper's 30 s and their audio is already decoded.
   function nextResolvableMediaGroup() {
+    var timing = contentTiming();
     var ordered = pendingTokenValues().filter(function resolvable(token) {
-      var window = tokenWindow(token);
-      return shouldResolveWithWhisper(token) && !token.resolving && !token.textModelPending && !tokenPassed(token) &&
+      var window = tokenWindow(token, timing);
+      return shouldResolveWithWhisper(token) && !token.resolving && !token.textModelPending && !tokenPassed(token, timing.playhead) &&
         (retryAudio.has(token.cacheKey) || mediaSegmentsForRange(window.startTime, window.endTime).length);
     }).sort(function upcomingFirst(left, right) {
       return left.timeSeconds - right.timeSeconds;
@@ -1023,11 +1027,11 @@
       var retry = retryAudio.get(token.cacheKey);
       return retry && retry.pcm === retained.pcm;
     });
-    var startTime = tokenWindow(ordered[0]).startTime;
+    var startTime = tokenWindow(ordered[0], timing).startTime;
     var group = [];
 
     ordered.some(function addToWindow(token) {
-      var endTime = tokenWindow(token).endTime;
+      var endTime = tokenWindow(token, timing).endTime;
       if (group.length && (endTime > startTime + WINDOW_SECONDS || !mediaSegmentsForRange(startTime, endTime).length)) {
         return true;
       }
@@ -1044,21 +1048,25 @@
     compactMediaSegments();
   }
 
-  function segmentNeeded(segment) {
+  function segmentNeeded(startTime, endTime, timing) {
     var needed = false;
 
     pendingTokens.forEach(function findCoveredToken(token) {
-      if (!needed && tokenNeedsAudio(token, segment.startTime, segment.endTime)) needed = true;
+      if (!needed && tokenNeedsAudio(token, startTime, endTime, timing)) needed = true;
     });
 
     return needed;
   }
 
   function compactMediaSegments() {
+    if (!mediaAudio.segments.length) return;
+    var timing = contentTiming();
     mediaAudio.segments.sort(function sortSegments(left, right) {
       return left.startTime - right.startTime;
     });
-    mediaAudio.segments = mediaAudio.segments.filter(segmentNeeded);
+    mediaAudio.segments = mediaAudio.segments.filter(function keep(segment) {
+      return segmentNeeded(segment.startTime, segment.endTime, timing);
+    });
   }
 
   function scheduleWhisperQueue() {
@@ -1109,11 +1117,11 @@
         if (audioWord) {
           // Positive lead: the word was ready before its caption could be displayed.
           debugLog("whisper resolved", JSON.stringify(audioWord),
-            "lead " + (token.timeSeconds - playheadSeconds()).toFixed(1) + "s");
+            "lead " + (token.timeSeconds - contentTiming().playhead).toFixed(1) + "s");
         }
       });
       // Each window shares a 30-second mono buffer. Bound memory to the 12 nearest windows.
-      var playhead = playheadSeconds();
+      var playhead = contentTiming().playhead;
       var windows = new Set();
       Array.from(retryAudio).sort(function nearest(left, right) {
         return Math.abs(left[1].time - playhead) - Math.abs(right[1].time - playhead);
@@ -1271,7 +1279,7 @@
     var buffered = earlyAudio;
     earlyAudio = [];
     if (pendingTokens.size && buffered.length) {
-      var playheadMs = playheadSeconds() * 1000;
+      var playheadMs = contentTiming().playhead * 1000;
       var tail = SLOT_GRACE_SECONDS;
       pendingTokens.forEach(function noteVisibleSlot(token) {
         if (!tokenPassed(token, playheadMs / 1000)) tail = Math.max(tail, playheadMs / 1000 - token.timeSeconds);
@@ -1380,10 +1388,11 @@
   }
 
   function visibleTokenMapping(text) {
-    var video = findVideo();
     var visibleWords = captionWords(text);
     if (!visibleWords.includes(rules.CENSORED_TOKEN)) return null;
-    var timelineWords = nearbyTimelineWords(video && Number.isFinite(video.currentTime) ? video.currentTime : 0);
+    var timing = contentTiming();
+    if (timing.ad) return null;
+    var timelineWords = nearbyTimelineWords(timing.playhead);
     var matches = new Map();
     var activeMatches = new Map();
     var start;

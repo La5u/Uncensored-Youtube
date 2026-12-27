@@ -278,6 +278,37 @@ async function boundedPrefetch() {
   assert.strictEqual(count.calls.length, 128, "unknown durations still have a hard segment cap");
 }
 
+async function adPlayback() {
+  for (const captionsFirst of [true, false]) {
+    const h = makeHarness();
+    h.video.closest = selector => selector.includes(".ad-showing") ? {} : null;
+    h.video.currentTime = 74;
+    if (captionsFirst) h.track(2);
+    await h.send(0, 5);
+    if (!captionsFirst) h.track(2);
+    await h.audio.setSabrAudioData(null);
+    assert.deepStrictEqual(h.calls, [5], "a long pre-roll must not expire prefetched content");
+  }
+
+  const h = makeHarness();
+  h.video.currentTime = 41;
+  h.track(2);
+  await h.send(0, 1);
+  h.video.closest = selector => selector.includes(".ad-showing") ? {} : null;
+  h.video.currentTime = 1;
+  h.video.duration = 2.5;
+  await h.send(0, 2);
+  assert.deepStrictEqual(h.calls, [], "an ad clock must not revive already passed content");
+  h.context.location.href = "https://www.youtube.com/watch?v=another";
+  h.track(2);
+  await h.send(3000, 3);
+  assert.deepStrictEqual(h.calls, [3], "reset the old playhead on navigation and ignore the ad duration");
+  h.video.closest = () => null;
+  h.video.currentTime = 10;
+  await h.send(0, 4);
+  assert.deepStrictEqual(h.calls, [3], "content clock resumes when the ad ends");
+}
+
 async function sparsePrefetch() {
   const expired = makeHarness();
   expired.video.currentTime = 8;
@@ -334,6 +365,7 @@ async function sparsePrefetch() {
 }
 
 (async function main() {
+  await adPlayback();
   await sparsePrefetch();
   await beforeCaptions();
   await boundedPrefetch();

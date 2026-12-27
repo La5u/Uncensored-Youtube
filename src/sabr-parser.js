@@ -106,6 +106,9 @@
           break;
         }
         offset = length.offset + length.value;
+        if (field === 2 && length.value === 11 && offset <= bytes.length) {
+          header.videoId = String.fromCharCode.apply(null, bytes.subarray(length.offset, offset));
+        }
       } else if (wire === 5) {
         offset += 4;
       } else if (wire === 1) {
@@ -147,6 +150,7 @@
     var onInitSegment = options && options.onInitSegment;
     var onInitComplete = options && options.onInitComplete;
     var skipMedia = options && options.skipMedia;
+    var expectedVideoId = options && options.expectedVideoId;
 
     function resetState() {
       audio.clear();
@@ -306,9 +310,15 @@
           if (pending.type === 20) {
             var media = parseMediaHeader(pending.data);
             if (media.headerId !== undefined) {
-              if (!headers[media.headerId]) headerCount += 1;
-              else finalizeSegment(media.headerId, true);
-              headers[media.headerId] = media;
+              // Ads and preloads share the watch URL. Reject their init and
+              // media before caching either, even when a header ID is reused.
+              if (expectedVideoId && media.videoId && media.videoId !== expectedVideoId) {
+                closeHeader(media.headerId, true);
+              } else {
+                if (!headers[media.headerId]) headerCount += 1;
+                else finalizeSegment(media.headerId, true);
+                headers[media.headerId] = media;
+              }
             }
           } else if (pending.header) {
             appendAudioChunk(pending.header, pending.data);
@@ -388,7 +398,7 @@
       return pending;
     }
 
-    function parserFor(streamId) {
+    function parserFor(streamId, videoId) {
       if (parsers.size >= PARSER_LIMIT) {
         ignoredStreams.add(streamId);
         return null;
@@ -396,6 +406,7 @@
       var state = { pending: new Map(), segments: [] };
 
       state.parser = createParser({
+        expectedVideoId: videoId,
         skipMedia: function unsupportedMedia(itag) {
           var init = completeInitFor(state, itag);
           return init && (init.codec === "video" || init.codec === "mp4");
@@ -437,10 +448,10 @@
         if (message.type === "start") {
           parsers.delete(message.streamId);
           ignoredStreams.delete(message.streamId);
-          state = parserFor(message.streamId);
+          state = parserFor(message.streamId, message.videoId);
         } else if (message.type === "chunk" && message.buffer) {
           if (!ignoredStreams.has(message.streamId)) {
-            state = parsers.get(message.streamId) || parserFor(message.streamId);
+            state = parsers.get(message.streamId) || parserFor(message.streamId, message.videoId);
             if (state && !state.parser.push(message.buffer) && state.parser.retired()) {
               parsers.delete(message.streamId);
               ignoredStreams.add(message.streamId);
