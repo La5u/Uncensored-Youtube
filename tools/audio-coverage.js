@@ -5,6 +5,7 @@ const { spawnSync } = require("child_process");
 const cache = new Map();
 const EXT = /\.(?:m4a|webm|opus|mp3|wav)$/i;
 const TOLERANCE = 0.08; // Opus padding / timestamp rounding, not missing seconds.
+const SAMPLE_RATE = 16000;
 
 function sourceDuration(dir, id) {
   try {
@@ -60,37 +61,43 @@ function probeAudio(file) {
 
 function coveredSlice(file, start, length, duration = null) {
   if (!Number.isFinite(start) || !Number.isFinite(length) || length <= 0) return null;
+  // Negative shifts keep the full window from zero. A late first sample must not move its end.
   start = Math.max(0, start);
   if (duration !== null && (!Number.isFinite(duration) || start >= duration)) return null;
-  const media = probeAudio(file);
-  if (!media || Math.max(media.start, media.offset) > start + TOLERANCE) return null;
-  // Input -ss is relative to format start. Check the window we actually decode,
-  // including the full requested length after either start clamp.
-  start = Math.max(start, media.offset);
   const end = Math.min(start + length, duration ?? Infinity);
-  if (end <= Math.max(start, media.start) || media.end <= start || media.end + TOLERANCE < end) return null;
-  return { file, offset: media.offset, seek: start - media.offset, duration: end - start };
+  const media = probeAudio(file);
+  if (!media) return null;
+  const decodeStart = Math.max(start, media.offset, media.start);
+  if (decodeStart > start + TOLERANCE || media.end + TOLERANCE < end ||
+      decodeStart >= end || decodeStart >= media.end) return null;
+  // Input -ss is relative to format start. Slot times are relative to the requested start.
+  return { file, offset: media.offset, seek: decodeStart - media.offset, duration: end - decodeStart,
+    leadingSamples: Math.round((decodeStart - start) * SAMPLE_RATE) };
 }
 
 function covers(file, start, end, duration = null) {
   return Number.isFinite(start) && Number.isFinite(end) && Boolean(coveredSlice(file, start, end - start, duration));
 }
 
-function decodeSlice({ file, seek, duration }, format) {
+function decodeSlice({ file, seek, duration, leadingSamples = 0 }, format) {
   const { error, status, stderr, stdout } = spawnSync("ffmpeg", [
     "-nostdin", "-v", "error", "-ss", String(seek), "-i", file, "-t", String(duration),
-    "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-ar", "16000", "-f", format, "pipe:1"
+    "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-ar", String(SAMPLE_RATE), "-f", format, "pipe:1"
   ], { maxBuffer: 8 * 1024 * 1024 });
   if (error) throw error;
   if (status !== 0 || stderr.length) throw new Error(stderr.toString() || `ffmpeg exited with ${status}`);
-  // The WAV muxer writes a variable-length header before the 16-bit samples.
+  // Validate real samples before adding silence. Piped WAV has a variable-length
+  // header with unknown chunk sizes, so it can be kept intact.
   const data = format === "wav" ? stdout.indexOf("data", 12) : 0;
-  const samples = format === "wav" ? (stdout.length - data - 8) / 2 : stdout.length / 4;
-  if (data < 0 || !Number.isInteger(samples) || samples <= 0 || samples < (duration - TOLERANCE) * 16000) {
+  const header = format === "wav" ? data + 8 : 0;
+  const bytesPerSample = format === "wav" ? 2 : 4;
+  const samples = (stdout.length - header) / bytesPerSample;
+  if (data < 0 || !Number.isInteger(samples) || samples <= 0 || samples < (duration - TOLERANCE) * SAMPLE_RATE) {
     throw Object.assign(new Error(`Incomplete decoded audio from ${file} for ${duration}s`),
       { code: "NO_AUDIO_COVERAGE" });
   }
-  return stdout;
+  if (!leadingSamples) return stdout;
+  return Buffer.concat([stdout.subarray(0, header), Buffer.alloc(leadingSamples * bytesPerSample), stdout.subarray(header)]);
 }
 
 function audioId(file) {

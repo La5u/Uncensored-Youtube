@@ -4,7 +4,7 @@ const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
 const { audioFingerprint, audioSection, findAudio, pcmSlice } = require("../tools/evaluate-whisper-only");
-const { covers, hasAudio, probeAudio } = require("../tools/audio-coverage");
+const { covers, decodeSlice, hasAudio, probeAudio } = require("../tools/audio-coverage");
 const { getWav } = require("../tools/deepgram-triage");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audio-sections-"));
@@ -109,11 +109,37 @@ try {
   missing(wav, 3, 1);
 
   const offset = path.join(dir, "offset.webm");
-  ffmpeg("-f", "lavfi", "-i", "sine=duration=11", "-c:a", "libopus", "-output_ts_offset", "0.05", offset);
-  assert.ok(probeAudio(offset).offset > 0);
-  missing(offset, 0, 11.1);
-  const control = ffmpeg("-ss", "0", "-i", offset, "-t", "10", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1");
-  assert.ok(getWav(offset, 2).equals(control), "positive origin must seek to zero");
+  ffmpeg("-f", "lavfi", "-i", "sine=duration=0.87", "-c:a", "libopus", "-output_ts_offset", "0.077", offset);
+  const { offset: origin, end } = probeAudio(offset);
+  // Both endpoints are within 80 ms of [0, 1], but the clip itself is over 80 ms short.
+  assert.ok(origin > 0.06 && origin <= 0.08 && end >= 0.92 && end - origin < 0.92);
+  assert.ok(covers(offset, 0, 1));
+  const slice = audioSection(offset, 0, 1);
+  const lead = Math.round(origin * 16000);
+  const pcm = pcmSlice(offset, 0, 1);
+  assert.ok(pcm.subarray(0, lead).every((sample) => sample === 0));
+  assert.deepStrictEqual(pcm.subarray(lead), pcmSlice(offset, origin, 1 - origin));
+  // With audio to spare, [20, 500) ms must match those exact samples of the longer window.
+  assert.deepStrictEqual(pcmSlice(offset, 0.02, 0.48), pcm.subarray(320, 8000));
+  missing(offset, 0, origin);
+  missing(offset, 0, end + 0.081);
+  missing(offset, end, 0.01);
+
+  // Negative starts keep the full window from zero, capped here by the known source end.
+  fs.writeFileSync(path.join(dir, "offset.source.json"), JSON.stringify({ videoId: "offset", duration: 0.5 }));
+  const control = ffmpeg("-ss", "0", "-i", offset, "-t", String(0.5 - origin),
+    "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1");
+  const audio = getWav(offset, 2);
+  const samples = audio.subarray(audio.indexOf("data", 12) + 8);
+  assert.strictEqual(samples.length, 8000 * 2);
+  assert.ok(samples.subarray(0, lead * 2).every((byte) => byte === 0));
+  assert.ok(samples.subarray(lead * 2).equals(control));
+
+  // A shorter replacement after probing must fail even with the leading silence.
+  ffmpeg("-f", "lavfi", "-i", "sine=duration=0.80", "-c:a", "libopus", "-output_ts_offset", "0.1", offset);
+  assert.ok(!covers(offset, 0, 0.5));
+  assert.throws(() => decodeSlice(slice, "f32le"), { code: "NO_AUDIO_COVERAGE" });
+
   const gap = path.join(dir, "gap.webm");
   ffmpeg("-f", "lavfi", "-i", "sine=duration=2", "-af", "aselect='not(between(t,0.5,1))'", "-c:a", "libopus", gap);
   missing(gap, 0, 2);
