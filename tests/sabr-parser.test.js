@@ -157,6 +157,7 @@ const decoderInit = concat([
   const accepted = Array.from(mixed).flatMap(byte => push(3, Uint8Array.of(byte)));
   assert.deepStrictEqual(accepted.map(s => [...new Uint8Array(s.buffer)]), [[...webmInit, 42]]);
   assert.deepStrictEqual(push(4, frame(other, false, [99])), [], "also filter on lazy stream creation");
+  assert.deepStrictEqual(push(4, frame("ad_1234567890", false, [99])), [], "foreign IDs can differ in length");
   assert.strictEqual(push(4, mediaPayload).length, 1, "headers without an owner remain supported");
 }
 streamDecoder.push({ type: "start", streamId: 1 });

@@ -15,6 +15,7 @@ function makeHarness(responses, browser = false) {
   const segments = [];
   const player = {};
   let captionMutation;
+  let playerMutation;
   const context = {
     location: { href: "https://www.youtube.com/watch?v=video-a" },
     document: { querySelector(selector) { return selector === "video" ? video : player; }, querySelectorAll() { return segments; } },
@@ -22,8 +23,14 @@ function makeHarness(responses, browser = false) {
     requestAnimationFrame(callback) { callback(); },
     MutationObserver: class MutationObserver {
       constructor(callback) { this.callback = callback; }
-      disconnect() { captionMutation = null; }
-      observe() { captionMutation = this.callback; }
+      disconnect() {
+        if (captionMutation === this.callback) captionMutation = null;
+        if (playerMutation === this.callback) playerMutation = null;
+      }
+      observe(target, options) {
+        if (options.attributeFilter) playerMutation = this.callback;
+        else captionMutation = this.callback;
+      }
     },
     URL,
     Float32Array,
@@ -130,7 +137,8 @@ function makeHarness(responses, browser = false) {
     return segments[0].textContent;
   }
   return { context, messages, posted, listeners, advance, start, token, addAudio, video, segments, textWorker,
-    renderCaption, notifyCaptionMutation, audio: context.UncensoredAudioInference };
+    renderCaption, notifyCaptionMutation, notifyPlayerClass() { playerMutation?.(); },
+    audio: context.UncensoredAudioInference };
 }
 
 module.exports = { makeHarness };

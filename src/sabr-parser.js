@@ -64,7 +64,7 @@
     return null;
   }
 
-  function parseMediaHeader(bytes) {
+  function parseMediaHeader(bytes, expectedVideoId) {
     var offset = 0;
     var header = {};
 
@@ -106,8 +106,19 @@
           break;
         }
         offset = length.offset + length.value;
-        if (field === 2 && length.value === 11 && offset <= bytes.length) {
-          header.videoId = String.fromCharCode.apply(null, bytes.subarray(length.offset, offset));
+        if (field === 2 && length.value && expectedVideoId) {
+          // Compare the explicit owner in place. Some streams omit this
+          // field, and a different owner's ID need not have the same size.
+          if (offset > bytes.length || length.value !== expectedVideoId.length) {
+            header.foreign = true;
+          } else {
+            for (var i = 0; i < length.value; i += 1) {
+              if (bytes[length.offset + i] !== expectedVideoId.charCodeAt(i)) {
+                header.foreign = true;
+                break;
+              }
+            }
+          }
         }
       } else if (wire === 5) {
         offset += 4;
@@ -308,11 +319,11 @@
           offset += count;
           if (pending.remaining) return true;
           if (pending.type === 20) {
-            var media = parseMediaHeader(pending.data);
+            var media = parseMediaHeader(pending.data, expectedVideoId);
             if (media.headerId !== undefined) {
               // Ads and preloads share the watch URL. Reject their init and
               // media before caching either, even when a header ID is reused.
-              if (expectedVideoId && media.videoId && media.videoId !== expectedVideoId) {
+              if (media.foreign) {
                 closeHeader(media.headerId, true);
               } else {
                 if (!headers[media.headerId]) headerCount += 1;

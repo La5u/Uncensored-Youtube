@@ -293,6 +293,7 @@ async function adPlayback() {
   const h = makeHarness();
   h.video.currentTime = 41;
   h.track(2);
+  h.listeners.timeupdate({ type: "timeupdate" });
   await h.send(0, 1);
   h.video.closest = selector => selector.includes(".ad-showing") ? {} : null;
   h.video.currentTime = 1;
@@ -305,8 +306,53 @@ async function adPlayback() {
   assert.deepStrictEqual(h.calls, [3], "reset the old playhead on navigation and ignore the ad duration");
   h.video.closest = () => null;
   h.video.currentTime = 10;
+  h.listeners.playing();
   await h.send(0, 4);
   assert.deepStrictEqual(h.calls, [3], "content clock resumes when the ad ends");
+}
+
+async function interruptedClocks() {
+  for (const gap of ["navigation", "between ads", "after ads"]) {
+    const h = makeHarness();
+    let ad = true;
+    h.video.closest = () => ad ? {} : null;
+    h.video.currentSrc = "blob:old";
+    if (gap === "navigation") {
+      ad = false;
+      h.video.currentTime = 500;
+      h.track(501);
+      h.listeners.timeupdate({ type: "timeupdate" });
+      h.context.location.href = "https://www.youtube.com/watch?v=another";
+      await h.send(500000, 99); // Last packet sampled on the previous clock.
+      ad = true;
+    }
+    for (let i = 0; i < 12; i++) {
+      h.video.currentTime = 74;
+      if (i === 6 && gap !== "navigation") ad = false;
+      if (i === 7 && gap === "between ads") ad = true;
+      await h.send(i * 10000, i);
+    }
+    h.audio.rememberTimedTextData({
+      tokens: Array.from({ length: 12 }, (_, i) => ({
+        tokenIndex: i, timeSeconds: 5 + i * 10, context: "say [__] now"
+      })),
+      timeline: []
+    }, "new-track");
+    await h.audio.setSabrAudioData(null);
+    assert.deepStrictEqual(h.calls, Array.from({ length: 12 }, (_, i) => i), gap);
+  }
+
+  const seek = makeHarness();
+  seek.video.currentTime = 600;
+  seek.track(12);
+  seek.listeners.timeupdate({ type: "timeupdate" });
+  seek.video.currentTime = 5;
+  seek.listeners.seeking();
+  seek.listeners.seeked();
+  seek.video.closest = () => ({});
+  seek.video.currentTime = 74;
+  await seek.send(10000, 5);
+  assert.deepStrictEqual(seek.calls, [5], "a seek into an ad must not keep the old playhead");
 }
 
 async function sparsePrefetch() {
@@ -365,6 +411,7 @@ async function sparsePrefetch() {
 }
 
 (async function main() {
+  await interruptedClocks();
   await adPlayback();
   await sparsePrefetch();
   await beforeCaptions();

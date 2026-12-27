@@ -31,6 +31,7 @@
   var audioDecisions = new Map(); // Completed inference, including abstentions.
   var failedTokens = new Set();
   var captionObserver = null;
+  var playerClassObserver = null;
   var captionObserverTarget = null;
   var visibleResolutionScheduled = false;
   var captionTimeline = [];
@@ -41,6 +42,8 @@
   var seekGeneration = 0;
   var observedVideo = null;
   var lastContentTime = 0;
+  var lastContentSource = "";
+  var interruptedSource = null;
   var lastPatchedCaptionText = "";
   var renderedCaptions = new WeakMap();
   var retryAudio = new Map();
@@ -123,6 +126,10 @@
   function resetForNavigation() {
     navigationGeneration += 1;
     lastContentTime = 0;
+    // On in-page navigation the previous media can outlive its watch URL.
+    // Save its confirmed source, not a reference to a detached player.
+    interruptedSource = lastContentSource || null;
+    lastContentSource = "";
     tokenMetadataKnown = false;
     earlyAudio = [];
     displayedRules.clear();
@@ -981,15 +988,35 @@
       : "";
   }
 
-  // The player can prefetch the main track while the video element reports
-  // an ad's clock and duration. Read the DOM once per pass over pending slots.
+  function playingAd(video) {
+    return Boolean(video && video.closest && video.closest(".ad-showing, .ad-interrupting"));
+  }
+
+  function sameInterruptedMedia(video) {
+    return interruptedSource !== null && (!video.currentSrc || interruptedSource === video.currentSrc);
+  }
+
+  // Reads from a prefetch callback are not proof that this video is playing.
+  // Retain only confirmed content time across ads, including class changes
+  // between two ads when the element is still reporting the previous clock.
   function contentTiming() {
     var video = findVideo();
-    if (video && video.closest && video.closest(".ad-showing, .ad-interrupting")) {
-      return { playhead: lastContentTime, ad: true };
-    }
-    if (video && Number.isFinite(video.currentTime)) lastContentTime = video.currentTime;
-    return { playhead: lastContentTime, duration: video && video.duration };
+    var ad = playingAd(video);
+    if (ad) interruptedSource = video.currentSrc || "";
+    if (!video || sameInterruptedMedia(video)) return { playhead: lastContentTime, ad: ad };
+    return { playhead: Number.isFinite(video.currentTime) ? video.currentTime : 0, duration: video.duration };
+  }
+
+  function contentPlayback(event) {
+    var video = observedVideo;
+    if (!video || playingAd(video)) return;
+    if (event && event.type === "timeupdate" && sameInterruptedMedia(video)) return;
+    if (Number.isFinite(video.currentTime)) lastContentTime = video.currentTime;
+    lastContentSource = video.currentSrc || "";
+    if (interruptedSource === null) return;
+    interruptedSource = null;
+    scheduleVisibleCaptionResolution();
+    scheduleWhisperQueue();
   }
 
   // Slots the viewer has already passed are not scored and their audio is released;
@@ -1553,6 +1580,18 @@
       return;
     }
     if (captionObserver) captionObserver.disconnect();
+    if (playerClassObserver) playerClassObserver.disconnect();
+    // Observe the player alone. Watching attributes on every caption and
+    // control in its subtree would put this on the hot path for animations.
+    playerClassObserver = new root.MutationObserver(function playerChanged() {
+      if (playingAd(observedVideo)) {
+        interruptedSource = observedVideo.currentSrc || "";
+      } else if (interruptedSource !== null) {
+        scheduleVisibleCaptionResolution();
+        scheduleWhisperQueue();
+      }
+    });
+    playerClassObserver.observe(target, { attributeFilter: ["class"] });
 
     captionObserver = new root.MutationObserver(function captionsChanged(mutations) {
       var captionText;
@@ -1582,11 +1621,20 @@
 
   function stopCaptionWatching() {
     if (captionObserver) captionObserver.disconnect();
+    if (playerClassObserver) playerClassObserver.disconnect();
+    playerClassObserver = null;
     captionObserver = null;
     captionObserverTarget = null;
+    unwatchVideo();
+  }
+
+  function unwatchVideo() {
     if (observedVideo) {
       observedVideo.removeEventListener("seeking", captionSeekStarted);
       observedVideo.removeEventListener("seeked", captionSeekFinished);
+      observedVideo.removeEventListener("loadedmetadata", contentPlayback);
+      observedVideo.removeEventListener("playing", contentPlayback);
+      observedVideo.removeEventListener("timeupdate", contentPlayback);
     }
     observedVideo = null;
   }
@@ -1595,17 +1643,18 @@
     var video = findVideo();
 
     if (!video || video === observedVideo) return;
-    if (observedVideo) {
-      observedVideo.removeEventListener("seeking", captionSeekStarted);
-      observedVideo.removeEventListener("seeked", captionSeekFinished);
-    }
+    unwatchVideo();
     observedVideo = video;
     observedVideo.addEventListener("seeking", captionSeekStarted);
     observedVideo.addEventListener("seeked", captionSeekFinished);
+    observedVideo.addEventListener("loadedmetadata", contentPlayback);
+    observedVideo.addEventListener("playing", contentPlayback);
+    observedVideo.addEventListener("timeupdate", contentPlayback);
   }
 
   function captionSeekStarted() {
     seekGeneration += 1;
+    lastContentTime = 0;
     lastPatchedCaptionText = "";
     displayedRules.forEach(function releaseShownRule(shown, index) {
       displayedRules.delete(index);
@@ -1619,6 +1668,7 @@
   }
 
   function captionSeekFinished() {
+    contentPlayback();
     if (textModelState === "failed" && options.rulesEnabled && !options.whisperFirst) {
       textModelState = "idle";
       resolvedTokens.forEach(function dropTemporaryRule(answer, key) {

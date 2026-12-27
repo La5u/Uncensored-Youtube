@@ -318,7 +318,27 @@ test("An ad caption matching a content cue cannot show or pin a content word", a
   await h.advance(0);
   assert.strictEqual(h.segments[0].textContent, raw);
   h.video.closest = () => null;
-  assert.strictEqual(h.renderCaption(raw), "say shit now");
+  h.notifyPlayerClass();
+  assert.strictEqual(h.segments[0].textContent, "say shit now", "no second caption mutation required");
+});
+
+test("A short main track can finish its last window after a pre-roll", async () => {
+  const h = makeHarness([reply => reply({ decision: { decisions: [{ word: "fuck", evidence: "candidate-score" }] } })]);
+  h.video.closest = () => ({});
+  h.video.currentSrc = "blob:ad";
+  h.video.currentTime = 74;
+  h.video.duration = 74.3;
+  h.start([h.token(0, 0, 9.5)], "track-a", "video-a", false, 10);
+  await h.advance(0);
+  assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, 0);
+  h.video.closest = () => null;
+  h.video.currentSrc = "blob:main";
+  h.video.currentTime = 0;
+  h.video.duration = 10;
+  h.notifyPlayerClass();
+  h.listeners.loadedmetadata();
+  await h.advance(0);
+  assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, 1);
 });
 
 test("Whisper first keeps only painted rules stable and still fills sibling slots", async () => {
