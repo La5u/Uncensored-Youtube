@@ -951,7 +951,9 @@
     if (supersedesDecision) {
       var key = token.cacheKey;
       var previous = resolvedTokens.get(key);
-      if (previous && previous.source === "media") resolvedTokens.delete(key);
+      // An earlier abstention can leave a final text fallback. Recompute it
+      // only if the new worker also abstains, so it cannot outrank fresh audio.
+      if (previous && (previous.source === "media" || previous.source === "text-model")) resolvedTokens.delete(key);
     }
     if (audioWord) {
       rememberResolution(token, audioWord, "media",
@@ -1428,19 +1430,21 @@
     }
     var candidates = activeMatches.size ? activeMatches : matches;
     if (candidates.size === 1) return candidates.values().next().value;
-    if (!options.whisperEnabled || activeMatches.size < 2) return null;
+    if (activeMatches.size < 2) return null;
 
-    // Overlapping rows can repeat the visible phrase. Only show audio that
-    // agrees at this position in every active match. Never pin a guess here.
+    // Overlapping rows can repeat the visible phrase. A final text answer
+    // can skip speech entirely. Never use a provisional or unconfirmed rule.
+    function finalWord(index) {
+      var answer = resolutionForTokenIndex(index);
+      return answer && (answer.source === "media" || answer.source === "text-model") &&
+        resolutionEnabled(answer) && answer.word;
+    }
     var alternatives = Array.from(activeMatches.values());
     return alternatives[0].map(function agreedSlot(index, ordinal) {
-      var first = resolutionForTokenIndex(index);
-      if (!first || first.source !== "media" || !resolutionEnabled(first)) return undefined;
-      var agreed = alternatives.every(function sameAudio(candidate) {
-        var other = resolutionForTokenIndex(candidate[ordinal]);
-        return other && other.source === "media" && resolutionEnabled(other) && other.word === first.word;
-      });
-      return agreed ? index : undefined;
+      var word = finalWord(index);
+      return word && alternatives.every(function sameWord(candidate) {
+        return finalWord(candidate[ordinal]) === word;
+      }) ? index : undefined;
     });
   }
 

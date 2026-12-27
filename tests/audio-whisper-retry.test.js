@@ -272,6 +272,35 @@ for (const mode of ["whisper-first", "whisper", "rules-first"]) {
   });
 }
 
+for (const mode of ["rules", "rules-first"]) {
+  test(mode + " displays matching final text answers on overlapping cues", async () => {
+    const raw = "say [__] now";
+    for (const other of ["fuck", "shit", "pending", "provisional", "media"]) {
+      if (mode === "rules" && (other === "provisional" || other === "media")) continue;
+      const h = makeHarness([done => done({ decision: { decisions: [
+        { word: "fuck", evidence: "candidate-score" }
+      ] } })]);
+      let scored = 0;
+      h.textWorker((data, done) => {
+        if (++scored === 1) return done({ word: "fuck", p: 0.99 });
+        if (other !== "pending") done({ word: other === "shit" ? "shit" : "fuck",
+          p: other === "provisional" || other === "media" ? 0.9 : 0.99 });
+      });
+      h.audio.setOptions({ rulesEnabled: true, whisperEnabled: mode !== "rules", whisperFirst: false });
+      if (other === "media") h.addAudio(5);
+      h.audio.rememberTimedTextData({
+        tokens: [h.token(0), h.token(1, 1, 1.5)],
+        timeline: [timedCue(raw, 0, 3), timedCue(raw, 0.5, 4, 1)]
+      }, "track-a");
+      await h.advance(0);
+      assert.strictEqual(scored, 2);
+      assert.strictEqual(h.renderCaption(raw),
+        other === "fuck" || other === "media" ? "say fuck now" : raw, other);
+      assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, other === "media" ? 1 : 0);
+    }
+  });
+}
+
 test("Whisper first keeps only painted rules stable and still fills sibling slots", async () => {
   for (const timing of ["early", "before frame", "hidden", "hidden span", "restored tab", "late"]) {
     let reply;
@@ -993,6 +1022,33 @@ test("#8. Scoring on a restarted worker requeues earlier skipped slots", async (
   assert.deepStrictEqual(h.messages.filter((message) => message.type === "transcribe")
     .map((message) => Array.from(message.data.options.slots, (slot) => slot.tokenIndex)), [[0], [1], [0]]);
   assert.strictEqual(h.audio.pendingTokenValues().length, 0);
+});
+
+test("A restarted speech worker can replace a final text fallback after an abstention", async () => {
+  const h = makeHarness([
+    done => done({ decision: { workerId: "first", decisions: [{ word: "", evidence: "none" }] } }),
+    done => done({ decision: { workerId: "second", decisions: [
+      { word: "shit", evidence: "acoustic-head", head: { word: "shit", p: 0.98 } }
+    ] } }),
+    done => done({ decision: { workerId: "second", decisions: [
+      { word: "fuck", evidence: "acoustic-head", head: { word: "fuck", p: 0.98 } }
+    ] } })
+  ]);
+  h.textWorker((data, done) => done({ word: "shit", p: 0.90 }));
+  h.audio.setOptions({ rulesEnabled: true, whisperEnabled: true, whisperFirst: false, acousticHead: true });
+  const raw = "say [__] now";
+  h.addAudio(38);
+  h.audio.rememberTimedTextData({
+    tokens: [h.token(0), h.token(1, 1, 35)],
+    timeline: [timedCue(raw, 0, 3), timedCue(raw, 34, 37, 1)]
+  }, "track-a");
+  await h.advance(0);
+  assert.deepStrictEqual(h.messages.filter(m => m.type === "transcribe")
+    .map(m => Array.from(m.data.options.slots, slot => slot.tokenIndex)), [[0], [1], [0]]);
+  assert.strictEqual(h.renderCaption(raw), "say fuck now");
+  const published = h.posted.map(m => JSON.parse(m.uncensoredWhisperResolution));
+  assert.deepStrictEqual(published.filter(r => r.tokenIndex === 0).map(r => [r.word, r.source]),
+    [["shit", "text-model"], ["fuck", "media"]]);
 });
 
 async function hybridUsesFullWhisperPath() {
