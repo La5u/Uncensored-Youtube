@@ -373,6 +373,25 @@ context.document.querySelector = () => ({ getOption: () => ({ languageCode: "en"
 const selected = timedTextDetails.at(-1);
 requestLanguage("lang=en&vssId=.en");
 assert.strictEqual(timedTextDetails.at(-1), selected, "ignore a different track when the player identifies its selection");
+const english = "lang=en&vssId=a.en";
+requestLanguage(english);
+publishCaptionWord("shit", "media", "candidate-score");
+const originalTrack = timedTextDetails.at(-1);
+requestLanguage(english + "&tlang=es");
+assert.strictEqual(timedTextDetails.at(-1), originalTrack, "a translation prefetch cannot retire the original");
+assert.strictEqual(requestLanguage(english), "what the shit?");
+context.document.querySelector = () => ({ getOption: () => ({
+  languageCode: "fr", vssId: "a.fr", translationLanguage: { languageCode: "en-US" }
+}) });
+const translated = "lang=fr&vssId=a.fr&tlang=en-us";
+assert.strictEqual(requestLanguage(translated), question);
+const translatedTrack = timedTextDetails.at(-1);
+assert.ok(translatedTrack.captionRevision > originalTrack.captionRevision);
+assert.strictEqual(translatedTrack.supported, true);
+publishCaptionWord("shit", "media", "candidate-score");
+requestLanguage("lang=fr&vssId=a.fr");
+assert.strictEqual(timedTextDetails.at(-1), translatedTrack);
+assert.strictEqual(requestLanguage(translated.replace("en-us", "en-US")), "what the shit?");
 context.document.querySelector = () => null;
 setCaptionModeWithTextModel(true, false, false);
 for (const punctuation of ["", "?", "..."]) {

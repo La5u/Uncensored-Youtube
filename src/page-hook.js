@@ -162,7 +162,9 @@
 
   function captionTrackId(url) {
     return ["lang", "kind", "name", "tlang", "vssId"].map(function trackPart(name) {
-      return name + "=" + encodeURIComponent(url.searchParams.get(name) || "");
+      var value = url.searchParams.get(name) || "";
+      if (name === "lang" || name === "tlang") value = value.toLowerCase();
+      return name + "=" + encodeURIComponent(value);
     }).join("&");
   }
 
@@ -175,8 +177,9 @@
       if (track && track.vssId && params.get("vssId") && track.vssId !== params.get("vssId")) return false;
       if (track && track.languageCode && params.get("lang") &&
           track.languageCode.toLowerCase() !== params.get("lang").toLowerCase()) return false;
-      if (track && track.translationLanguage && track.translationLanguage.languageCode &&
-          track.translationLanguage.languageCode !== params.get("tlang")) return false;
+      var target = track && track.translationLanguage && track.translationLanguage.languageCode;
+      if (track && (track.vssId || track.languageCode || target) &&
+          (target || "").toLowerCase() !== (params.get("tlang") || "").toLowerCase()) return false;
     } catch (error) {}
     return true;
   }
