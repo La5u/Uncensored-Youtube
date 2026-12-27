@@ -322,6 +322,49 @@ test("An ad caption matching a content cue cannot show or pin a content word", a
   assert.strictEqual(h.segments[0].textContent, "say shit now", "no second caption mutation required");
 });
 
+test("A rendered cue can be the first indication of an ad", () => {
+  const h = makeHarness([]);
+  h.audio.setOptions({ whisperEnabled: false });
+  const raw = "say [__] now";
+  h.audio.rememberTimedTextData({
+    tokens: [{ ...h.token(0), deterministicWord: "shit" }],
+    timeline: [timedCue(raw, 0, 3)]
+  }, "track-a");
+  h.video.closest = () => ({});
+  assert.strictEqual(h.renderCaption(raw), raw);
+  h.video.closest = () => null;
+  h.notifyPlayerClass();
+  assert.strictEqual(h.segments[0].textContent, "say shit now");
+});
+
+test("A main source that starts under the ad class uses its own clock for repeated lines", () => {
+  for (const start of [0, 600]) {
+    const h = makeHarness([]);
+    h.audio.setOptions({ whisperEnabled: false });
+    const raw = "say [__] now";
+    h.video.closest = () => ({});
+    h.video.currentSrc = "blob:main";
+    h.video.currentTime = start + 1;
+    h.audio.rememberTimedTextData({
+      tokens: ["shit", "fuck"].map((deterministicWord, index) => ({
+        ...h.token(index, index, start + 1 + index * 37), eventTokenIndex: 0, deterministicWord
+      })),
+      timeline: [timedCue(raw, start, start + 3, 0), timedCue(raw, start + 37, start + 40, 1)]
+    }, "track-a");
+    h.listeners.loadedmetadata({ type: "loadedmetadata" });
+    h.listeners.playing({ type: "playing" });
+    assert.strictEqual(h.renderCaption(raw), raw);
+    h.video.closest = () => null;
+    h.notifyPlayerClass();
+    assert.strictEqual(h.segments[0].textContent, "say shit now");
+    for (const t of [2, 3, 38]) {
+      h.video.currentTime = start + t;
+      h.listeners.timeupdate({ type: "timeupdate" });
+    }
+    assert.strictEqual(h.renderCaption(raw), "say fuck now");
+  }
+});
+
 test("A short main track can finish its last window after a pre-roll", async () => {
   const h = makeHarness([reply => reply({ decision: { decisions: [{ word: "fuck", evidence: "candidate-score" }] } })]);
   h.video.closest = () => ({});
@@ -331,12 +374,18 @@ test("A short main track can finish its last window after a pre-roll", async () 
   h.start([h.token(0, 0, 9.5)], "track-a", "video-a", false, 10);
   await h.advance(0);
   assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, 0);
-  h.video.closest = () => null;
   h.video.currentSrc = "blob:main";
   h.video.currentTime = 0;
   h.video.duration = 10;
+  h.listeners.loadedmetadata({ type: "loadedmetadata" });
+  h.listeners.playing({ type: "playing" });
   h.notifyPlayerClass();
-  h.listeners.loadedmetadata();
+  h.video.closest = () => null;
+  h.notifyPlayerClass();
+  for (const t of [0.2, 0.5]) {
+    h.video.currentTime = t;
+    h.listeners.timeupdate({ type: "timeupdate" });
+  }
   await h.advance(0);
   assert.strictEqual(h.messages.filter(m => m.type === "transcribe").length, 1);
 });

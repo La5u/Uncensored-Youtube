@@ -312,6 +312,28 @@ async function adPlayback() {
 }
 
 async function interruptedClocks() {
+  const idle = makeHarness();
+  idle.video.currentTime = 500;
+  idle.video.currentSrc = "blob:old";
+  idle.audio.rememberTimedTextData({ tokens: [], timeline: [] }, "no-blanks");
+  idle.context.location.href = "https://www.youtube.com/watch?v=another";
+  await idle.send(0, 1);
+  idle.video.closest = () => ({});
+  idle.track(12);
+  await idle.send(10000, 2);
+  assert.deepStrictEqual(idle.calls, [1, 2], "navigation from a track without listeners preserves the first packet");
+
+  const paused = makeHarness();
+  paused.video.currentSrc = "blob:ad";
+  paused.video.currentTime = 74;
+  paused.video.closest = () => ({});
+  paused.track(12);
+  paused.listeners.playing({ type: "playing" });
+  paused.video.closest = () => null;
+  for (let i = 0; i < 3; i++) paused.listeners.timeupdate({ type: "timeupdate" });
+  await paused.send(0, 1);
+  assert.deepStrictEqual(paused.calls, [1], "repeated samples of the ad end time do not confirm playback");
+
   for (const gap of ["navigation", "between ads", "after ads"]) {
     const h = makeHarness();
     let ad = true;

@@ -44,6 +44,7 @@
   var lastContentTime = 0;
   var lastContentSource = "";
   var interruptedSource = null;
+  var resumeTime = null;
   var lastPatchedCaptionText = "";
   var renderedCaptions = new WeakMap();
   var retryAudio = new Map();
@@ -128,7 +129,9 @@
     lastContentTime = 0;
     // On in-page navigation the previous media can outlive its watch URL.
     // Save its confirmed source, not a reference to a detached player.
-    interruptedSource = lastContentSource || null;
+    var previous = activeVideoId && !lastContentSource && findVideo();
+    interruptedSource = lastContentSource || (previous ? previous.currentSrc || "" : null);
+    resumeTime = null;
     lastContentSource = "";
     tokenMetadataKnown = false;
     earlyAudio = [];
@@ -996,25 +999,41 @@
     return interruptedSource !== null && (!video.currentSrc || interruptedSource === video.currentSrc);
   }
 
+  function interruptClock(video) {
+    interruptedSource = video.currentSrc || "";
+    resumeTime = null;
+  }
+
   // Reads from a prefetch callback are not proof that this video is playing.
   // Retain only confirmed content time across ads, including class changes
   // between two ads when the element is still reporting the previous clock.
   function contentTiming() {
     var video = findVideo();
-    var ad = playingAd(video);
-    if (ad) interruptedSource = video.currentSrc || "";
-    if (!video || sameInterruptedMedia(video)) return { playhead: lastContentTime, ad: ad };
+    if (playingAd(video)) interruptClock(video);
+    if (!video || sameInterruptedMedia(video)) return { playhead: lastContentTime };
     return { playhead: Number.isFinite(video.currentTime) ? video.currentTime : 0, duration: video.duration };
   }
 
   function contentPlayback(event) {
     var video = observedVideo;
-    if (!video || playingAd(video)) return;
-    if (event && event.type === "timeupdate" && sameInterruptedMedia(video)) return;
-    if (Number.isFinite(video.currentTime)) lastContentTime = video.currentTime;
+    if (!video || !Number.isFinite(video.currentTime)) return;
+    if (playingAd(video)) {
+      interruptClock(video);
+      return;
+    }
+    // The main source can start before the ad class clears. In that case
+    // there is no second playing event. Two advancing samples distinguish
+    // playback from a stale end time between ads.
+    if (event && event.type === "timeupdate" && sameInterruptedMedia(video) &&
+        (resumeTime === null || video.currentTime <= resumeTime)) {
+      resumeTime = video.currentTime;
+      return;
+    }
+    lastContentTime = video.currentTime;
     lastContentSource = video.currentSrc || "";
     if (interruptedSource === null) return;
     interruptedSource = null;
+    resumeTime = null;
     scheduleVisibleCaptionResolution();
     scheduleWhisperQueue();
   }
@@ -1417,9 +1436,14 @@
   function visibleTokenMapping(text) {
     var visibleWords = captionWords(text);
     if (!visibleWords.includes(rules.CENSORED_TOKEN)) return null;
-    var timing = contentTiming();
-    if (timing.ad) return null;
-    var timelineWords = nearbyTimelineWords(timing.playhead);
+    // Protect buffered audio while the clock is uncertain, but always match
+    // visible content against the current frame, never an earlier occurrence.
+    var video = findVideo();
+    if (playingAd(video)) {
+      interruptClock(video);
+      return null;
+    }
+    var timelineWords = nearbyTimelineWords(video && Number.isFinite(video.currentTime) ? video.currentTime : 0);
     var matches = new Map();
     var activeMatches = new Map();
     var start;
@@ -1585,7 +1609,7 @@
     // control in its subtree would put this on the hot path for animations.
     playerClassObserver = new root.MutationObserver(function playerChanged() {
       if (playingAd(observedVideo)) {
-        interruptedSource = observedVideo.currentSrc || "";
+        interruptClock(observedVideo);
       } else if (interruptedSource !== null) {
         scheduleVisibleCaptionResolution();
         scheduleWhisperQueue();
