@@ -139,7 +139,7 @@ the encoder states around every slot, and its word probabilities are fused with
 Whisper's scores. The fused word is used when it clears a threshold, else
 Whisper's word; where Whisper is confident, a fused word of the same family
 keeps Whisper's form (`fuck`/`fucking`). Fused changes are labelled
-`acoustic-fusion`. The popup's "Sound check" switch is on by default.
+`acoustic-fusion`. It is always on where Whisper runs.
 If its weights fail to load, Whisper runs without it.
 A weight file without fusion parameters only fills slots where Whisper abstains
 or nearly ties. Measured precision / coverage (Whisper only 2026-11-15 synthetic rows; frozen and dense rows

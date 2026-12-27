@@ -4,19 +4,24 @@
   var runtime = globalThis.browser || globalThis.chrome;
   var storage = runtime.storage.local;
   // Rounded historical estimates. Rules only used 160 videos (6,706 scored slots)
-  // and the standard audio modes used 158 (6,599 slots).
+  // and the standard audio modes used 158 (6,599 slots). Shares of all hidden words, from the
+  // measured precision (correct / filled) and coverage (correct / all): 89/46, 95/94, 97/95, 97/95.
   var MODES = [
-    { id: "rules", title: "Rules only", precision: "≈89%", coverage: "≈46%", cpu: "Minimal",
-      description: "Fill words from caption context instantly. Uncertain slots stay hidden." },
-    { id: "rules-first", title: "Rules first", precision: "≈95%", coverage: "≈94%", cpu: "Moderate",
-      description: "Rules fill what they can; local Whisper listens only to the rest." },
+    { id: "rules", title: "Rules only", correct: 46, wrong: 6, missed: 48, cpu: "Minimal",
+      hint: "Uses captions only.",
+      description: "Guesses each word from the captions around it. Unsure ones stay hidden." },
+    { id: "rules-first", title: "Rules first", correct: 94, wrong: 5, missed: 1, cpu: "Moderate",
+      hint: "Listens only when needed.",
+      description: "Guesses from the captions, then listens to the audio for the rest." },
     { id: "auto", title: "Automatic",
-      description: "Whisper first on devices fast enough for it, Rules first otherwise." },
-    { id: "whisper-first", title: "Whisper first", precision: "≈97%", coverage: "≈95%", cpu: "High",
-      description: "Whisper checks every slot; a rule word already shown stays on screen." },
-    { id: "whisper", title: "Whisper only", precision: "≈97%", coverage: "≈95%", cpu: "High",
-      decoderOnly: { precision: "≈97%", coverage: "≈90%" },
-      description: "Only local Whisper audio recognition; no context rules." }
+      hint: "Picks the best mode for your device.",
+      description: "Whisper first if your device is fast enough, otherwise Rules first." },
+    { id: "whisper-first", title: "Whisper first", correct: 95, wrong: 3, missed: 2, cpu: "High",
+      hint: "Listens to every word.",
+      description: "Listens to the audio for every word. Uses captions if the audio lags." },
+    { id: "whisper", title: "Whisper only", correct: 95, wrong: 3, missed: 2, cpu: "High",
+      hint: "Uses audio only.",
+      description: "Listens to the audio for every word and never guesses from captions." }
   ];
   var DEFAULT_MODE = "auto";
 
@@ -43,28 +48,31 @@
 
   function showEnabled(enabled) {
     element("enabled").checked = enabled;
+    // Off keeps the chosen mode in view; only the figures for a running mode go.
     element("modeControls").disabled = !enabled;
+    element("modeStats").hidden = !enabled;
+    element("modeCpu").hidden = !enabled;
   }
 
   // Automatic uses the next-video recommendation from background.js.
+  var infoOpen = false;
   var current = { autoMode: "rules-first", measured: false };
 
   function show(index) {
     var mode = MODES[index];
     var used = mode.id === "auto" ? find(current.autoMode) || find("rules-first") : mode;
-    var metrics = used.id !== "rules" && !element("acousticHead").checked ? used.decoderOnly : used;
 
     element("mode").value = String(index);
     element("mode").setAttribute("aria-valuetext", mode.title);
     element("modeTitle").textContent = mode.title;
-    element("modeDescription").textContent = mode.description;
-    element("modeCurrent").hidden = mode.id !== "auto";
-    element("modeCurrent").textContent = "Next video: " + used.title + (current.measured ? "" : " (measuring)");
-    element("modePrecision").textContent = metrics && metrics.precision ? metrics.precision : "Not measured";
-    element("modeCoverage").textContent = metrics && metrics.coverage ? metrics.coverage : "Not measured";
-    element("modeCpu").textContent = used.cpu;
-    // The sound check only runs where Whisper does.
-    element("acousticHead").disabled = used.id === "rules";
+    // The (i) button swaps the short hint for the full explanation.
+    element("modeText").textContent = !infoOpen ? mode.hint : mode.description +
+      (mode.id === "auto" ? " Next video: " + used.title + (current.measured ? "." : " (still checking speed).") : "");
+    element("modeCpu").textContent = used.cpu + " CPU";
+    ["correct", "wrong", "missed"].forEach(function showShare(share) {
+      element(share + "Bar").style.flexGrow = used[share];
+      element(share).textContent = used[share] + "% " + share;
+    });
   }
 
   function showMode(id) {
@@ -73,10 +81,9 @@
 
   element("versionLabel").textContent = "v" + runtime.runtime.getManifest().version;
   showMode(DEFAULT_MODE);
-  storage.get({ enabled: true, mode: null, rulesEnabled: true, whisperEnabled: true, acousticHead: true,
+  storage.get({ enabled: true, mode: null, rulesEnabled: true, whisperEnabled: true,
     autoMode: "rules-first", whisperSpeed: [] }).then(function loaded(values) {
     current = { autoMode: values.autoMode, measured: values.whisperSpeed.length >= 5 };
-    element("acousticHead").checked = values.acousticHead !== false;
     showMode(storedMode(values));
     showEnabled(storedEnabled(values));
   }, function useDefault() {
@@ -93,8 +100,11 @@
   element("mode").addEventListener("change", function save() {
     storage.set({ mode: MODES[Number(element("mode").value)].id });
   });
-  element("acousticHead").addEventListener("change", function saveHead() {
+  element("infoButton").addEventListener("click", function toggleInfo() {
+    infoOpen = !infoOpen;
+    element("infoButton").setAttribute("aria-expanded", String(infoOpen));
     show(Number(element("mode").value));
-    storage.set({ acousticHead: element("acousticHead").checked });
   });
+  // Sound check has no switch any more; clear a stored "off" that could not be undone.
+  storage.remove("acousticHead");
 })();

@@ -2,41 +2,31 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Uncensored YouTube</title>
     <link rel="stylesheet" href="popup.css">
   </head>
   <body>
-    <main>
-      <header>
-        <h1>Uncensored YouTube</h1>
-        <input id="enabled" class="switch" type="checkbox" role="switch" aria-label="Uncensor captions" title="Uncensor captions" checked>
-      </header>
-      <fieldset id="modeControls">
-        <p class="description">Choose how hidden words are restored.</p>
-        <input id="mode" type="range" min="0" max="4" step="1" aria-label="Mode" aria-describedby="modeDetails">
-        <ol class="stops" aria-hidden="true">
-          <li>Rules</li><li>Rules first</li><li>Automatic</li><li>Whisper first</li><li>Whisper</li>
-        </ol>
-        <section id="modeDetails" aria-live="polite">
-          <strong id="modeTitle"></strong>
-          <small id="modeDescription"></small>
-          <small id="modeCurrent" hidden></small>
-          <dl>
-            <dt>Precision</dt><dd id="modePrecision"></dd>
-            <dt>Coverage</dt><dd id="modeCoverage"></dd>
-            <dt>CPU load</dt><dd id="modeCpu"></dd>
-          </dl>
-        </section>
-        <label class="option"><input id="acousticHead" type="checkbox" checked> Sound check
-          <small>Whisper modes: a small audio model double-checks each word Whisper picks.</small></label>
-      </fieldset>
-      <p class="note">Estimates from earlier versions on different samples of English videos. Results vary by video.</p>
-      <footer>
-        <small id="versionLabel" class="version"></small>
-        <small> · <a href="https://lasu.dev/legal/" target="_blank" rel="noopener noreferrer">Privacy</a></small>
-      </footer>
-    </main>
+    <header class="row">
+      <h1>Uncensored YouTube</h1>
+      <input id="enabled" class="switch" type="checkbox" role="switch" aria-label="Uncensor captions" title="Uncensor captions" checked>
+    </header>
+    <fieldset id="modeControls">
+      <div class="mode">
+        <strong id="modeTitle"></strong>
+        <button id="infoButton" type="button" aria-label="About this mode" aria-expanded="false" aria-controls="modeText">i</button>
+        <span id="modeCpu"></span>
+      </div>
+      <input id="mode" type="range" min="0" max="4" step="1" aria-label="Mode" aria-describedby="modeText">
+      <p id="modeText" aria-live="polite"></p>
+      <div id="modeStats" title="Estimates from earlier versions on different samples of English videos. Results vary by video.">
+        <div class="chart" aria-hidden="true"><i id="correctBar"></i><i id="wrongBar"></i><i id="missedBar"></i></div>
+        <div class="row"><span id="correct"></span><span id="wrong"></span><span id="missed"></span></div>
+      </div>
+    </fieldset>
+    <footer class="row">
+      <a href="https://github.com/la5u/Uncensored-Youtube" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <span id="versionLabel"></span>
+    </footer>
     <script src="popup.js"></script>
   </body>
 </html>

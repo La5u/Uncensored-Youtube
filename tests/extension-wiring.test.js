@@ -51,33 +51,37 @@ assert.ok(popupModes.every((mode) => mode === "auto" || content.includes(`${mode
 assert.ok(popupScript.includes('var DEFAULT_MODE = "auto";'));
 
 // Popup: stored values pick the slider stop; Automatic shows the next video’s recommendation.
-async function popupShows(stored, toggleHead = false) {
-  const elements = {}, listeners = {};
+async function popupShows(stored, info = true) {
+  const elements = {}, listeners = {}, removed = [];
   const element = (id) => elements[id] || (elements[id] = {
-    setAttribute() {}, addEventListener(type, listener) { listeners[id + type] = listener; }
+    style: {}, setAttribute() {}, addEventListener(type, listener) { listeners[id + type] = listener; }
   });
   require("vm").runInNewContext(popupScript, {
     document: { getElementById: element },
     chrome: { runtime: { getManifest: () => ({ version: "1" }) },
-      storage: { local: { get: (defaults) => Promise.resolve(Object.assign({}, defaults, stored)), set() {} } } }
+      storage: { local: { get: (defaults) => Promise.resolve(Object.assign({}, defaults, stored)), set() {}, remove(key) { removed.push(key); } } } }
   });
   await new Promise((resolve) => setImmediate(resolve));
-  if (toggleHead) {
-    elements.acousticHead.checked = !elements.acousticHead.checked;
-    listeners.acousticHeadchange();
-  }
-  return { precision: elements.modePrecision.textContent, coverage: elements.modeCoverage.textContent, mode: popupModes[elements.mode.value], current: elements.modeCurrent.hidden ? null : elements.modeCurrent.textContent,
-    cpu: elements.modeCpu.textContent, soundCheck: !elements.acousticHead.disabled, enabled: !elements.modeControls.disabled };
+  assert.deepStrictEqual(removed, ["acousticHead"]);
+  assert.strictEqual(elements.modeStats.hidden, elements.modeControls.disabled);
+  assert.strictEqual(elements.modeCpu.hidden, elements.modeControls.disabled);
+  const hint = elements.modeText.textContent;
+  if (info) listeners.infoButtonclick();
+  assert.strictEqual(elements.modeText.textContent !== hint, info);
+  return { shares: ["correct", "wrong", "missed"].map((share) => elements[share].textContent).join(", "), mode: popupModes[elements.mode.value],
+    current: (elements.modeText.textContent.match(/Next video: (.+)\.$/) || [])[1] || null,
+    cpu: elements.modeCpu.textContent.replace(/ CPU$/, ""), enabled: !elements.modeControls.disabled };
 }
 (async () => {
-  assert.deepStrictEqual(await popupShows({}), { precision: "≈95%", coverage: "≈94%", mode: "auto", current: "Next video: Rules first (measuring)", cpu: "Moderate", soundCheck: true, enabled: true });
+  assert.deepStrictEqual(await popupShows({}), { shares: "94% correct, 5% wrong, 1% missed", mode: "auto", current: "Rules first (still checking speed)", cpu: "Moderate", enabled: true });
   assert.deepStrictEqual(await popupShows({ autoMode: "whisper-first", whisperSpeed: [1, 1, 1, 1, 1] }),
-    { precision: "≈97%", coverage: "≈95%", mode: "auto", current: "Next video: Whisper first", cpu: "High", soundCheck: true, enabled: true });
+    { shares: "95% correct, 3% wrong, 2% missed", mode: "auto", current: "Whisper first", cpu: "High", enabled: true });
   assert.strictEqual((await popupShows({ rulesEnabled: true, whisperEnabled: true })).mode, "auto");
   assert.strictEqual((await popupShows({ whisperEnabled: false })).mode, "rules");
-  assert.deepStrictEqual(await popupShows({ mode: "rules" }), { precision: "≈89%", coverage: "≈46%", mode: "rules", current: null, cpu: "Minimal", soundCheck: false, enabled: true });
-  assert.strictEqual((await popupShows({ mode: "whisper", acousticHead: false })).coverage, "≈90%");
-  assert.strictEqual((await popupShows({ mode: "whisper" }, true)).coverage, "≈90%");
+  assert.deepStrictEqual(await popupShows({ mode: "rules" }), { shares: "46% correct, 6% wrong, 48% missed", mode: "rules", current: null, cpu: "Minimal", enabled: true });
+  assert.strictEqual((await popupShows({ mode: "whisper", acousticHead: false })).shares, "95% correct, 3% wrong, 2% missed");
+  // The figures and CPU show without opening the explanation.
+  assert.deepStrictEqual(await popupShows({}, false), { shares: "94% correct, 5% wrong, 1% missed", mode: "auto", current: null, cpu: "Moderate", enabled: true });
   // Stored "off" and legacy both-off become the switch off with the slider at Automatic.
   for (const stored of [{ mode: "off" }, { rulesEnabled: false, whisperEnabled: false }]) {
     const shown = await popupShows(stored);
@@ -89,16 +93,27 @@ async function popupShows(stored, toggleHead = false) {
   process.exitCode = 1;
 });
 
-test("7. Sound check off shows figures only for measured combinations", async () => {
-  for (const stored of [
-    { mode: "whisper-first" }, { mode: "rules-first" },
-    { mode: "auto", autoMode: "whisper-first" }, { mode: "auto", autoMode: "rules-first" }
-  ]) {
-    const { precision, coverage } = await popupShows(stored, true);
-    assert.deepStrictEqual([precision, coverage], ["Not measured", "Not measured"], JSON.stringify(stored));
+test("turning the popup off and on keeps the chosen mode", async () => {
+  const elements = {}, listeners = {}, store = { mode: "whisper-first" };
+  const element = (id) => elements[id] || (elements[id] = {
+    style: {}, setAttribute() {}, addEventListener(type, listener) { listeners[id + type] = listener; }
+  });
+  const open = async () => {
+    require("vm").runInNewContext(popupScript, {
+      document: { getElementById: element },
+      chrome: { runtime: { getManifest: () => ({ version: "1" }) },
+        storage: { local: { get: (defaults) => Promise.resolve({ ...defaults, ...store }), set(values) { Object.assign(store, values); }, remove() {} } } }
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await open();
+  for (const enabled of [false, true]) {
+    elements.enabled.checked = enabled;
+    listeners.enabledchange();
+    await open();
+    assert.deepStrictEqual({ ...store }, { mode: "whisper-first", enabled });
+    assert.deepStrictEqual([elements.modeTitle.textContent, elements.enabled.checked], ["Whisper first", enabled]);
   }
-  const decoder = await popupShows({ mode: "whisper", acousticHead: false });
-  assert.deepStrictEqual([decoder.precision, decoder.coverage], ["≈97%", "≈90%"]);
 });
 
 test("9. AMO source notes name both current release archives", () => {
@@ -113,9 +128,8 @@ for (const file of ["docs/RULES.md"]) {
     assert.match(read(file), /1\.6\.3 disables the generated word-class group and retains the diagnostic miner/);
   });
 }
-// The acoustic head: one popup switch, on by default, loaded where Whisper runs (both browsers' worker).
-assert.ok(popup.includes('id="acousticHead" type="checkbox" checked'));
-assert.ok(popupScript.includes("acousticHead: true") && content.includes("acousticHead: true"));
+// The acoustic head: on by default, no popup switch, loaded where Whisper runs (both browsers' worker).
+assert.ok(content.includes("acousticHead: true"));
 const worker = read("src/whisper-module-worker.js");
 assert.ok(worker.includes('import "./acoustic-head.js";'));
 assert.ok(worker.includes('UncensoredAcousticHead.load(new URL("./models/acoustic-head-cnn.bin"'));
