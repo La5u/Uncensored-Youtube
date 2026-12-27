@@ -29,6 +29,7 @@ function pairedFixtures(reports) {
 function compareModes(reports) {
   const fixtures = pairedFixtures(reports);
   const tiers = {};
+  const excludedByTier = {};
   let excluded = 0;
   for (const row of fixtures.values()) {
     const base = row["rules-only"];
@@ -37,6 +38,7 @@ function compareModes(reports) {
     }
     if (modes.some(mode => row[mode].skipped)) {
       excluded++;
+      excludedByTier[base.pairClass] = (excludedByTier[base.pairClass] || 0) + 1;
       continue;
     }
     const audio = row["whisper-only"].audioFingerprint;
@@ -77,12 +79,19 @@ function compareModes(reports) {
   if (!Object.keys(tiers).length || Object.values(tiers).some(tier => !tier.scored)) {
     throw new Error("No paired labeled benchmark slots for a selected tier");
   }
-  return { excluded, tiers };
+  return { excluded, excludedByTier, tiers };
 }
 
-function checkBenchmark({ excluded, tiers }) {
+function checkBenchmark({ excluded, excludedByTier, tiers }, { release = false } = {}) {
   console.log(`Excluded ${excluded} skipped fixtures from all modes`);
+  for (const [name, count] of Object.entries(excludedByTier)) {
+    console.log(`  ${name} · ${count} excluded`);
+    if (!tiers[name]) throw new Error(`No paired fixtures left for selected tier ${name}`);
+  }
+  if (release && !tiers.synthetic) throw new Error("Release benchmark requires synthetic data");
+  if (release && excluded) throw new Error("Release benchmark has skipped fixtures");
   for (const [name, { fixtures, scored, metrics }] of Object.entries(tiers)) {
+    if (name === "unknown" || name === "conflict") throw new Error(`Unverified benchmark provenance: ${name}`);
     console.log(`${name} · ${fixtures} paired fixtures · ${scored} scored slots`);
     for (const [mode, { attempted, correct }] of Object.entries(metrics)) {
       const precision = attempted ? (100 * correct / attempted).toFixed(1) + "%" : "n/a";
@@ -93,7 +102,10 @@ function checkBenchmark({ excluded, tiers }) {
     // decisions. Per-rule admission is a separate, tier-specific audit.
     for (const key of ["rules-first", "rules-first displayed"]) {
       const result = metrics[key];
-      if (!result && key === "rules-first displayed") continue;
+      if (!result && key === "rules-first displayed") {
+        if (release) throw new Error(`${name} missing displayed Rules first results`);
+        continue;
+      }
       if (!result.attempted || result.correct / result.attempted < 0.9) {
         throw new Error(`${name} Rules first precision below 90% or no fills (${key})`);
       }
@@ -113,7 +125,7 @@ if (require.main === module) {
   const reports = Object.fromEntries(modes.map(mode => [mode, read(path.join(directory, mode + ".json"))]));
   const summary = compareModes(reports);
   addDisplayMetrics(summary, reports, normalizeFixtureManifest(read(manifest)))
-    .then(() => checkBenchmark(summary)).catch(error => {
+    .then(() => checkBenchmark(summary, { release: process.argv.slice(4).includes("--release") })).catch(error => {
       console.error(error);
       process.exitCode = 1;
     });

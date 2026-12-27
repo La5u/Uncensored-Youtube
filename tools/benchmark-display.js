@@ -82,9 +82,13 @@ async function replay(body, mode, results, model, late = false) {
 
 async function addDisplayMetrics(summary, reports, manifest) {
   const files = new Map(manifest.map(f => [f.name, f]));
+  const fixtures = pairedFixtures(reports);
+  if (files.size !== manifest.length || files.size !== fixtures.size || manifest.some(f => !fixtures.has(f.name))) {
+    throw new Error("Benchmark reports must include each manifest entry exactly once");
+  }
   const model = text.parse(fs.readFileSync(path.resolve(__dirname, "../src/models/text-model.bin")));
   const folder = path.resolve(__dirname, "../test-fixtures");
-  for (const [name, row] of pairedFixtures(reports)) {
+  for (const [name, row] of fixtures) {
     if (modes.some(mode => row[mode].skipped)) continue;
     const fixture = files.get(name);
     const base = row["rules-only"];

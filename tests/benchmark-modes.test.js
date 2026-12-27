@@ -41,11 +41,49 @@ test("Comparisons require complete strict reports on identical inputs and labels
   }
   const input = reports();
   input["whisper-only"].fixtures[0].skipped = true;
-  const { tiers, excluded } = compareModes(input);
+  const { tiers, excluded, excludedByTier } = compareModes(input);
   assert.equal(excluded, 1);
+  assert.deepEqual(excludedByTier, { synthetic: 1 });
   assert.deepEqual(Object.keys(tiers), ["manual-auto"]);
+  assert.throws(() => checkBenchmark(compareModes(input)), /No paired.*synthetic/);
   input["whisper-only"].fixtures[1].skipped = true;
   assert.throws(() => compareModes(input), /No paired labeled/);
+});
+
+test("A release benchmark needs the primary tier and every selected fixture", () => {
+  const manual = reports();
+  for (const r of Object.values(manual)) r.fixtures.shift();
+  const secondary = compareModes(manual);
+  checkBenchmark(secondary); // A secondary-only development comparison is valid.
+  assert.throws(() => checkBenchmark(secondary, { release: true }), /requires synthetic/);
+
+  const mixed = reports();
+  for (const r of Object.values(mixed)) {
+    r.fixtures.push({ ...r.fixtures[0], name: "partial", skipped: r.mode === "rules-first" });
+  }
+  const summary = compareModes(mixed);
+  assert.deepEqual(summary.excludedByTier, { synthetic: 1 });
+  checkBenchmark(summary);
+  assert.throws(() => checkBenchmark(summary, { release: true }), /skipped fixtures/);
+
+  for (const tier of ["unknown", "conflict"]) {
+    const invalid = reports();
+    for (const r of Object.values(invalid)) r.fixtures[0].pairClass = tier;
+    assert.throws(() => checkBenchmark(compareModes(invalid)), /provenance/);
+  }
+  const complete = compareModes(reports());
+  assert.throws(() => checkBenchmark(complete, { release: true }), /missing displayed/i);
+  for (const tier of Object.values(complete.tiers)) tier.metrics["rules-first displayed"] = tier.metrics["rules-first"];
+  checkBenchmark(complete, { release: true });
+});
+
+test("Display replay rejects reports that silently omit a manifest entry or duplicate a name", async () => {
+  const { addDisplayMetrics } = require("../tools/benchmark-display");
+  const input = reports();
+  const manifest = input["rules-only"].fixtures.map(({ name }) => ({ name }));
+  for (const extra of [{ name: "missing" }, manifest[0]]) {
+    await assert.rejects(addDisplayMetrics(compareModes(input), input, manifest.concat(extra)), /manifest/i);
+  }
 });
 
 test("Display replay scores the painted word when a later answer differs", async () => {

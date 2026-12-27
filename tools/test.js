@@ -40,7 +40,7 @@ function benchmark(directory) {
     run("node", ["tools/evaluate-whisper-only.js", "--mode", mode, "--rulesScoring", "strict",
       "--manifest", manifest, ...cache, "--output", file]);
   }
-  run("node", ["tools/benchmark-modes.js", directory, manifest]);
+  run("node", ["tools/benchmark-modes.js", directory, manifest, ...(release ? ["--release"] : [])]);
 }
 
 function archivedBenchmark() {

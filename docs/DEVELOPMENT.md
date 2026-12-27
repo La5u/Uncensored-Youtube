@@ -116,11 +116,20 @@ timestamp/decode coverage validation.
 
 `npm test -- --benchmark` uses the default audio manifest. Pass
 `--benchmark-manifest=path/to/fixtures.json` to select another local set with the
-same format. Missing files fail setup. If one mode skips a fixture, the comparison
-omits it from all four modes. The check compares caption and audio fingerprints,
-slot order, times and expected words. It reports strict precision and correct
-coverage for each tier. Rules first, the starting mode in Automatic, must reach
-90% precision on both offline decisions and displayed words.
+same format. Missing files fail setup. Each report must account for the complete
+manifest. If one mode skips a fixture, the comparison omits it from all four
+modes and reports exclusions by tier. A selected tier cannot disappear entirely.
+Unknown or conflicting provenance cannot pass the check. The evaluator derives
+tiers from source reports. Keep manual-auto comparisons separate from synthetic.
+
+The check compares caption and audio fingerprints, slot order, times and expected
+words. It reports strict precision and correct coverage for each tier. Rules first,
+the starting mode in Automatic, must reach 90% precision on both offline decisions
+and displayed words. Coverage is reported separately with no minimum threshold.
+When running `npm run test:release -- --benchmark`, use a manifest with primary
+synthetic evidence and verified audio for every fixture. The release benchmark
+rejects skipped fixtures. A manual-only development comparison remains available
+via `npm test -- --benchmark`.
 
 The display check replays the recorded audio decisions and runs the text model
 through the playback queue. A simulated player renders one whole cue at a time
