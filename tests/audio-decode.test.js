@@ -375,6 +375,90 @@ async function interruptedClocks() {
   seek.video.currentTime = 74;
   await seek.send(10000, 5);
   assert.deepStrictEqual(seek.calls, [5], "a seek into an ad must not keep the old playhead");
+
+  const midroll = makeHarness();
+  midroll.video.currentSrc = "blob:content";
+  midroll.video.currentTime = 600;
+  midroll.track(12);
+  midroll.listeners.timeupdate({ type: "timeupdate" });
+  midroll.video.currentSrc = "blob:ad";
+  midroll.video.currentTime = 3;
+  midroll.video.closest = () => ({});
+  midroll.listeners.seeking();
+  midroll.listeners.seeked();
+  await midroll.send(0, 1);
+  assert.deepStrictEqual(midroll.calls, [], "seeking inside a separate ad must not revive passed content");
+}
+
+async function delayedCaptionsAfterInterruption() {
+  for (const transition of ["same source", "already swapped"]) {
+    const h = makeHarness();
+    if (transition === "already swapped") {
+      h.video.currentSrc = "blob:old";
+      h.audio.rememberTimedTextData({ tokens: [], timeline: [] }, "no-blanks");
+      h.context.location.href = "https://www.youtube.com/watch?v=another";
+    } else {
+      h.video.closest = () => ({});
+      h.video.currentTime = 74;
+    }
+    h.video.currentSrc = "blob:main";
+    await h.send(0, 0);
+    h.video.closest = () => null;
+    // Captions are off. No video listeners or caption events are needed.
+    for (let i = 1; i <= 30; i++) {
+      h.video.currentTime = i * 10;
+      await h.send(i * 10000, i);
+    }
+    assert.deepStrictEqual(h.calls, [], transition + ": no speculative decoding");
+    h.track(301);
+    await h.audio.setSabrAudioData(null);
+    assert.deepStrictEqual(h.calls, [29, 30], transition + ": retain the current lead-in after five minutes");
+  }
+
+  const burst = makeHarness();
+  burst.video.currentSrc = "blob:ad";
+  burst.video.closest = () => ({});
+  burst.video.currentTime = 74;
+  await burst.send(0, 1);
+  burst.video.closest = () => null;
+  for (let i = 7; i <= 10; i++) {
+    burst.video.currentTime += 0.01;
+    await burst.send(i * 10000, i);
+  }
+  burst.video.closest = () => ({});
+  burst.track(2);
+  await burst.audio.setSabrAudioData(null);
+  assert.deepStrictEqual(burst.calls, [1], "a single burst of prefetch cannot confirm an advancing ad clock");
+}
+
+async function navigationWithOldMedia() {
+  for (const route of ["home", "mid-roll"]) {
+    const h = makeHarness();
+    h.video.currentTime = 500;
+    h.video.currentSrc = "blob:old";
+    if (route === "home") {
+      h.audio.rememberTimedTextData({ tokens: [], timeline: [] }, "no-blanks");
+      h.context.location.href = "https://www.youtube.com/";
+      h.listeners["yt-navigate-finish"]();
+    } else {
+      h.track(501);
+      h.listeners.timeupdate({ type: "timeupdate" });
+      h.video.currentSrc = "blob:ad";
+      h.video.closest = () => ({});
+      h.video.currentTime = 74;
+      h.listeners.timeupdate({ type: "timeupdate" });
+      h.video.closest = () => null;
+    }
+    h.context.location.href = "https://www.youtube.com/watch?v=another";
+    await h.send(0, 1);
+    h.video.currentTime += 0.1;
+    await h.send(10000, 2);
+    h.video.currentSrc = "blob:next";
+    h.video.currentTime = 0;
+    h.track(12);
+    await h.audio.setSabrAudioData(null);
+    assert.deepStrictEqual(h.calls, [1, 2], route + ": preserve opening packets while the old video still advances");
+  }
 }
 
 async function sparsePrefetch() {
@@ -433,6 +517,8 @@ async function sparsePrefetch() {
 }
 
 (async function main() {
+  await delayedCaptionsAfterInterruption();
+  await navigationWithOldMedia();
   await interruptedClocks();
   await adPlayback();
   await sparsePrefetch();

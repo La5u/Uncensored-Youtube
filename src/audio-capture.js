@@ -127,10 +127,12 @@
   function resetForNavigation() {
     navigationGeneration += 1;
     lastContentTime = 0;
-    // On in-page navigation the previous media can outlive its watch URL.
-    // Save its confirmed source, not a reference to a detached player.
-    var previous = activeVideoId && !lastContentSource && findVideo();
-    interruptedSource = lastContentSource || (previous ? previous.currentSrc || "" : null);
+    // The old player can survive a trip through Home or still be on an ad.
+    // Preserve the interruption across non-watch pages without holding a DOM node.
+    if (activeVideoId) {
+      var previous = (interruptedSource !== null || !lastContentSource) && findVideo();
+      interruptedSource = previous ? previous.currentSrc || "" : lastContentSource || interruptedSource;
+    }
     resumeTime = null;
     lastContentSource = "";
     tokenMetadataKnown = false;
@@ -387,7 +389,7 @@
 
   function bufferEarlyAudio(detail) {
     if (detail.buffer.byteLength > EARLY_AUDIO_BYTES) return;
-    var playheadMs = contentTiming().playhead * 1000;
+    var playheadMs = contentTiming(detail).playhead * 1000;
     var bytes = 0;
     var duration = 0;
     var count = 0;
@@ -1004,14 +1006,37 @@
     resumeTime = null;
   }
 
-  // Reads from a prefetch callback are not proof that this video is playing.
-  // Retain only confirmed content time across ads, including class changes
-  // between two ads when the element is still reporting the previous clock.
-  function contentTiming() {
+  function contentTiming(prefetch) {
     var video = findVideo();
-    if (playingAd(video)) interruptClock(video);
+    if (playingAd(video)) {
+      interruptClock(video);
+    } else if (prefetch && video && sameInterruptedMedia(video) && Number.isFinite(video.currentTime) &&
+        earlyAudioRelevant(prefetch, video.currentTime * 1000, 0)) {
+      // Before captions there are no playback listeners. Sample the player
+      // only with packets that could still belong at this position. An old
+      // clock at 500 s must not expire a new video's opening packets.
+      // Wait out the slot grace period so one burst of packets in a
+      // short gap between ads cannot confirm the ad's moving clock.
+      if (clockAdvanced(video, SLOT_GRACE_SECONDS)) recordContentTime(video);
+    }
     if (!video || sameInterruptedMedia(video)) return { playhead: lastContentTime };
     return { playhead: Number.isFinite(video.currentTime) ? video.currentTime : 0, duration: video.duration };
+  }
+
+  function clockAdvanced(video, minimum) {
+    if (resumeTime === null || video.currentTime < resumeTime) resumeTime = video.currentTime;
+    return video.currentTime - resumeTime > minimum;
+  }
+
+  function recordContentTime(video) {
+    lastContentTime = video.currentTime;
+    lastContentSource = video.currentSrc || "";
+    if (interruptedSource === null) return;
+    interruptedSource = null;
+    resumeTime = null;
+    if (!tokenMetadataKnown) return;
+    scheduleVisibleCaptionResolution();
+    scheduleWhisperQueue();
   }
 
   function contentPlayback(event) {
@@ -1024,18 +1049,8 @@
     // The main source can start before the ad class clears. In that case
     // there is no second playing event. Two advancing samples distinguish
     // playback from a stale end time between ads.
-    if (event && event.type === "timeupdate" && sameInterruptedMedia(video) &&
-        (resumeTime === null || video.currentTime <= resumeTime)) {
-      resumeTime = video.currentTime;
-      return;
-    }
-    lastContentTime = video.currentTime;
-    lastContentSource = video.currentSrc || "";
-    if (interruptedSource === null) return;
-    interruptedSource = null;
-    resumeTime = null;
-    scheduleVisibleCaptionResolution();
-    scheduleWhisperQueue();
+    if (event && event.type === "timeupdate" && sameInterruptedMedia(video) && !clockAdvanced(video, 0)) return;
+    recordContentTime(video);
   }
 
   // Slots the viewer has already passed are not scored and their audio is released;
@@ -1677,6 +1692,13 @@
   }
 
   function captionSeekStarted() {
+    // An ad can seek its own media. A seek on the content source still
+    // counts even if it immediately triggers a mid-roll.
+    if (playingAd(observedVideo) && lastContentSource && observedVideo.currentSrc &&
+        observedVideo.currentSrc !== lastContentSource) {
+      interruptClock(observedVideo);
+      return;
+    }
     seekGeneration += 1;
     lastContentTime = 0;
     lastPatchedCaptionText = "";
