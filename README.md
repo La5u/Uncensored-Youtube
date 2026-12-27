@@ -59,9 +59,9 @@ Rows marked stale/superseded describe older versions of the code.
 - rules `4356:39:d9bx96`
 - rulesAux `7bu55f`
 - rulesEngine `14vinr6`
-- decision `66f3lo`
-- transcriptGeneration `14ci9rv`
-- textModel `1i9f6n5`
+- decision `yew5sj`
+- transcriptGeneration `10hc6n4`
+- textModel `11qbetw`
 
 </details>
 <!-- evaluation-metrics:end -->
@@ -139,9 +139,9 @@ the encoder states around every slot, and its word probabilities are fused with
 Whisper's scores. The fused word is used when it clears a threshold, else
 Whisper's word; where Whisper is confident, a fused word of the same family
 keeps Whisper's form (`fuck`/`fucking`). Fused changes are labelled
-`acoustic-fusion`. It is on by default; the popup's "Sound check for unclear
-words" switches it off. If its weights fail to load, Whisper runs without it;
-a weight file without fusion parameters only fills slots where Whisper abstains
+`acoustic-fusion`. The popup's "Sound check" switch is on by default.
+If its weights fail to load, Whisper runs without it.
+A weight file without fusion parameters only fills slots where Whisper abstains
 or nearly ties. Measured precision / coverage (Whisper only 2026-11-15 synthetic rows; frozen and dense rows
 re-measured 2026-11-18 on the 1.6.3 code, word-class rules off; JS evaluator, decoder → fusion):
 
@@ -276,7 +276,7 @@ text-source notes are in
 ## Build
 
 ```sh
-./build.sh 1.6.3
+./build.sh
 ```
 
 This creates separate Chromium and Firefox ZIPs in `dist/`. See

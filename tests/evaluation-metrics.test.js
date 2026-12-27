@@ -12,12 +12,29 @@ const {
   currentFingerprints,
   fingerprintMismatches,
   strictProvenanceRequested,
+  hasSourceReports,
   render,
   metricsPath
 } = require("../tools/evaluation-metrics");
 
 const data = load();
 assert.doesNotThrow(() => validate(data));
+const archive = fs.mkdtempSync(path.join(os.tmpdir(), "metric-sources-"));
+try {
+  const generated = path.join(archive, "corpus", "generated");
+  fs.mkdirSync(generated, { recursive: true });
+  fs.writeFileSync(path.join(generated, "unrelated.json"), "{}");
+  assert.strictEqual(hasSourceReports(data, archive), false);
+  for (const { source } of data.rows.filter(row => row.source)) {
+    assert.ok(source.report.startsWith("corpus/generated/"), "keep archived sources out of temporary storage");
+    const file = path.join(archive, source.report);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "{}");
+    assert.strictEqual(hasSourceReports(data, archive), true, "one configured source triggers strict verification");
+  }
+} finally {
+  fs.rmSync(archive, { recursive: true });
+}
 const manual = data.rows.find((row) => row.id === "manual-auto");
 assert.ok(Math.abs(manual.correct / manual.attempted - 0.89598) < 0.00001);
 assert.strictEqual(data.rows.find((row) => row.id === "held-out-test").available, false);

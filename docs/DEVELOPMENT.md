@@ -22,6 +22,12 @@ The text worker test compares the shipped model against the JavaScript reference
 with and without SIMD. The host tests simulate browser messages and worker failures.
 Run `npm run test:release` and browser checks before shipping.
 
+The private metric reports listed in `docs/evaluation-metrics.json` belong under
+`corpus/generated/`. Keep the five historical gap and popup reports under
+`corpus/generated/evaluation-reports/` when restoring an older workspace.
+The release check verifies every configured source once any of them is present.
+Other corpus JSON files can be used independently.
+
 Whisper contract: `transcribeDetailed` resolves a decision with a string `word` (empty is a
 valid abstention); model/initialization exceptions reject, and worker/host failures arrive as
 errors, never as empty decisions. The page caller retries a failure once after 250 ms, then
@@ -77,7 +83,7 @@ Modes: `off` (the popup switch off), `rules`, `rules-first`, `whisper-first`, `w
 (`--expect=shit` for the default video).
 
 Requires Linux, Firefox, `web-ext`, `pactl` with a working audio server, `flock` and network.
-Build first (`./build.sh 1.6.3`); the runner pins runtime hashes and refuses stale builds.
+Build first with `./build.sh`. The runner pins runtime hashes and refuses stale builds.
 Firefox runs native headless on the hidden `special:uncensored-smoke` workspace (`--workspace`);
 never fall back to a visible browser. A muted, zero-volume null sink isolates playback, a shared
 lock prevents overlapping runs, and cleanup targets only owned processes. Checks correlate
@@ -116,9 +122,11 @@ coverage for each tier. Rules first, the starting mode in Automatic, must reach
 90% precision on both offline decisions and displayed words.
 
 The display check replays the recorded audio decisions and runs the text model
-through the playback queue. A simulated player renders each whole cue at its
-midpoint, with a separate span per blank. The main comparison assumes answers
-are ready. Two extra Whisper first rows show what appears before audio arrives
+through the playback queue. A simulated player renders one whole cue at a time
+at its midpoint, with a separate span per blank. It omits neighboring lines
+that a rolling player might show at the same time. Overlapping identical cues
+can therefore be ambiguous. The main comparison assumes answers are ready.
+Two extra Whisper first rows show what appears before audio arrives
 and what stays visible when it arrives late. These scenarios do not measure
 how often audio arrives on time in a browser.
 

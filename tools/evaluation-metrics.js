@@ -69,6 +69,10 @@ function strictProvenanceRequested(options = {}) {
   return options === true || options.strictProvenance === true;
 }
 
+function hasSourceReports(data, directory = root) {
+  return data.rows.some(row => row.source && fs.existsSync(path.resolve(directory, row.source.report)));
+}
+
 function percent(value) {
   return value == null ? "—" : `${(value * 100).toFixed(2)}%`;
 }
@@ -585,6 +589,7 @@ module.exports = {
   currentFingerprints,
   fingerprintMismatches,
   strictProvenanceRequested,
+  hasSourceReports,
   render,
   metricsPath
 };

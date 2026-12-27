@@ -93,7 +93,7 @@
       "precision": 0.8536585365853658,
       "coverage": 0.3181818181818182,
       "source": {
-        "report": "tmp/rule-campaign/gap-sample-rules-only-current.json",
+        "report": "corpus/generated/evaluation-reports/gap-sample-rules-only-current.json",
         "reportFingerprint": "sha256:9addd5ae80ab407bf606f0e87a1cc3d7063e40d3de1e1a8d01e4f1401f1c7e69",
         "mode": "rules-only",
         "complete": true,
@@ -142,7 +142,7 @@
       "precision": 0.9486590038314177,
       "coverage": 0.49659045326915363,
       "source": {
-        "report": "tmp/popup-figures-1.6.3/js/dense-rules-only.json",
+        "report": "corpus/generated/evaluation-reports/dense-rules-only.json",
         "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:973377dc195dd2a5c61d42abc516b81bfe37884869be9bb8ebe5afef49845323",
         "mode": "rules-only",
@@ -167,7 +167,7 @@
       "precision": 0.9651695692025665,
       "coverage": 0.8599428338097183,
       "source": {
-        "report": "tmp/popup-figures-1.6.3/js/dense-whisper.json",
+        "report": "corpus/generated/evaluation-reports/dense-whisper.json",
         "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:4ce1ea2d0bea5f632cd45ca15f3c67bd8449691865a963cee2580eaeade7c365",
         "mode": "whisper-only",
@@ -192,7 +192,7 @@
       "precision": 0.9633986928104575,
       "coverage": 0.902817476521029,
       "source": {
-        "report": "tmp/popup-figures-1.6.3/js/dense-whisper-first.json",
+        "report": "corpus/generated/evaluation-reports/dense-whisper-first.json",
         "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:766cddb695a960c394881661b16dd5e001dfde9066e54c7ddaefbe6c0e36fc43",
         "mode": "rules+whisper",
@@ -217,7 +217,7 @@
       "precision": 0.9507625272331155,
       "coverage": 0.8909759085340956,
       "source": {
-        "report": "tmp/popup-figures-1.6.3/js/dense-rules-first.json",
+        "report": "corpus/generated/evaluation-reports/dense-rules-first.json",
         "creatorGrouping": "legacy-id-or-name",
         "reportFingerprint": "sha256:eaa922be34edee27ef78c6774a389baf91fb2c387b0de93023a50c3d0d92b183",
         "mode": "rules-first",

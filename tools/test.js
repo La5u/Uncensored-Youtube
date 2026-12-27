@@ -8,13 +8,11 @@ const flags = new Set(process.argv.slice(2));
 const release = flags.has("--release");
 
 // A clean checkout has no private source reports. A partial set must fail the release check.
-const sources = require("../docs/evaluation-metrics.json").rows.flatMap(row => row.source ? [row.source.report] : []);
-const generated = path.join(root, "corpus/generated");
-const corpusAvailable = sources.some(file => fs.existsSync(path.resolve(root, file))) ||
-  (fs.existsSync(generated) && fs.readdirSync(generated).some(name => name.endsWith(".json")));
-if (release && !corpusAvailable) console.log("Skipping strict metrics provenance: none of the private source reports are available.");
+const metrics = require("./evaluation-metrics");
+const haveSources = release && metrics.hasSourceReports(metrics.load());
+if (release && !haveSources) console.log("Skipping strict metrics provenance: none of the private source reports are available.");
 run("node", ["tools/evaluation-metrics.js", "--check",
-  ...(release && corpusAvailable ? ["--strict-provenance"] : [])]);
+  ...(haveSources ? ["--strict-provenance"] : [])]);
 
 function run(command, args) {
   const result = spawnSync(command, args, {
